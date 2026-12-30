@@ -4,8 +4,10 @@ import { vectorizeInBrowser } from './browserVectorizer';
 const API_HOST = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/+$/, '') || '';
 const API_BASE = `${API_HOST}/api/v1`;
 
-function isStaticGitHubPages(): boolean {
-  return typeof window !== 'undefined' && !API_HOST && window.location.hostname.endsWith('github.io');
+function isStaticHost(): boolean {
+  if (typeof window === 'undefined' || API_HOST) return false;
+  const host = window.location.hostname;
+  return host !== 'localhost' && host !== '127.0.0.1';
 }
 
 async function handleResponse<T>(res: Response): Promise<T> {
@@ -31,8 +33,9 @@ export async function convertImage(
   params: { file?: File; imageId?: string; settings: ConversionSettings },
   signal?: AbortSignal,
 ): Promise<ConversionResponse> {
-  // On GitHub Pages with no external API configured, run genuine VTracer WebAssembly on-device!
-  if (isStaticGitHubPages() && params.file) {
+  // On static deployments (Vercel / GitHub Pages) with no external API configured,
+  // run genuine VTracer 1.1.0 WebAssembly directly on-device with zero network errors!
+  if (isStaticHost() && params.file) {
     return vectorizeInBrowser(params.file, params.settings);
   }
 
