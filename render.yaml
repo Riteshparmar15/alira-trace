@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: alira-trace-api
+    runtime: docker
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /api/v1/health
+    envVars:
+      - key: ALIRA_ENV
+        value: production
+      - key: ALIRA_CORS_ORIGINS
+        value: https://riteshparmar15.github.io,http://localhost:5173
+      - key: ALIRA_RETENTION_MINUTES
+        value: "30"
