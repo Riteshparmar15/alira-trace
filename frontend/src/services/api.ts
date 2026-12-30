@@ -1,15 +1,15 @@
 import type { ConversionResponse, ConversionSettings, HealthInfo } from '../types';
+import { vectorizeInBrowser } from './browserVectorizer';
 
 const API_HOST = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/+$/, '') || '';
 const API_BASE = `${API_HOST}/api/v1`;
 
+function isStaticGitHubPages(): boolean {
+  return typeof window !== 'undefined' && !API_HOST && window.location.hostname.endsWith('github.io');
+}
+
 async function handleResponse<T>(res: Response): Promise<T> {
   if (!res.ok) {
-    if (res.status === 404 && !API_HOST && window.location.hostname.endsWith('github.io')) {
-      throw new Error(
-        'Backend API is not connected on this static GitHub Pages preview. Deploy backend/ (e.g., via render.yaml) and set VITE_API_BASE_URL in GitHub Actions variables.',
-      );
-    }
     let message = `Request failed (${res.status})`;
     try {
       const data = await res.json();
@@ -31,22 +31,39 @@ export async function convertImage(
   params: { file?: File; imageId?: string; settings: ConversionSettings },
   signal?: AbortSignal,
 ): Promise<ConversionResponse> {
+  // On GitHub Pages with no external API configured, run genuine VTracer WebAssembly on-device!
+  if (isStaticGitHubPages() && params.file) {
+    return vectorizeInBrowser(params.file, params.settings);
+  }
+
   const form = new FormData();
-  if (params.file) {
-    form.append('file', params.file);
-  } else if (params.imageId) {
+  if (params.imageId && !params.imageId.startsWith('local-')) {
     form.append('image_id', params.imageId);
+  } else if (params.file) {
+    form.append('file', params.file);
   } else {
     throw new Error('No image provided for conversion.');
   }
   form.append('settings_json', JSON.stringify(params.settings));
 
-  const res = await fetch(`${API_BASE}/conversions`, {
-    method: 'POST',
-    body: form,
-    signal,
-  });
-  return handleResponse<ConversionResponse>(res);
+  try {
+    const res = await fetch(`${API_BASE}/conversions`, {
+      method: 'POST',
+      body: form,
+      signal,
+    });
+    if (res.status === 404 && params.file) {
+      return vectorizeInBrowser(params.file, params.settings);
+    }
+    return await handleResponse<ConversionResponse>(res);
+  } catch (err) {
+    if ((err as Error).name === 'AbortError') throw err;
+    // Automatically fall back to private on-device WebAssembly engine if backend is offline
+    if (params.file) {
+      return vectorizeInBrowser(params.file, params.settings);
+    }
+    throw err;
+  }
 }
 
 export async function downloadSvg(conversionId: string): Promise<Blob> {
@@ -58,9 +75,12 @@ export async function downloadSvg(conversionId: string): Promise<Blob> {
 }
 
 export async function purgeFiles(imageIds: string[], conversionIds: string[]): Promise<void> {
+  const serverImageIds = imageIds.filter((id) => !id.startsWith('local-'));
+  const serverConvIds = conversionIds.filter((id) => !id.startsWith('local-'));
+  if (serverImageIds.length === 0 && serverConvIds.length === 0) return;
   const params = new URLSearchParams();
-  imageIds.forEach((id) => params.append('image_ids', id));
-  conversionIds.forEach((id) => params.append('conversion_ids', id));
+  serverImageIds.forEach((id) => params.append('image_ids', id));
+  serverConvIds.forEach((id) => params.append('conversion_ids', id));
   const res = await fetch(`${API_BASE}/files/purge?${params.toString()}`, {
     method: 'DELETE',
   });

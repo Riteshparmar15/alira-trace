@@ -63,11 +63,11 @@ export function ConverterPage() {
       setIsConverting(true);
       setError(null);
       try {
-        const useFile = opts?.forceFile || !imageId;
+        const useFile = opts?.forceFile || !imageId || imageId.startsWith('local-');
         const res = await convertImage(
           useFile && sourceFile
             ? { file: sourceFile, settings }
-            : { imageId: imageId ?? undefined, settings },
+            : { file: sourceFile ?? undefined, imageId: imageId ?? undefined, settings },
           ctrl.signal,
         );
         if (!ctrl.signal.aborted) {

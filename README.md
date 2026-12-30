@@ -19,10 +19,11 @@ ALIRA TRACE is an **all-in-one image-to-SVG vectorization** web application that
 
 ---
 
-## Live Deployment Architecture
+## Live Deployment (Zero-Backend GitHub Pages!)
 
-- **Frontend (Static — GitHub Pages)**: Automatically built and deployed via `.github/workflows/deploy-pages.yml` (`https://riteshparmar15.github.io/alira-trace/`).
-- **Backend (Python FastAPI + VTracer + OpenCV)**: GitHub Pages only serves static files, so host the `backend/` Docker service on a Python/Docker platform (e.g., **Render** using the included [`render.yaml`](render.yaml), Railway, or Fly.io), then set the GitHub repository Actions variable **`VITE_API_BASE_URL`** to your deployed backend URL and re-run the Pages workflow.
+- **Live Site:** [https://riteshparmar15.github.io/alira-trace/](https://riteshparmar15.github.io/alira-trace/)
+- Runs **100% in your browser** using the official **`@visioncortex/vtracer` v1.1.0 WebAssembly** engine — **no backend server, no API secrets, and no uploads leaving your device.**
+- When running locally with the FastAPI backend (`http://127.0.0.1:8001`) or with `VITE_API_BASE_URL` configured, the app automatically upgrades to the **Server Hybrid Geometry + Gradient Engine** (`render.yaml` blueprint included for one-click Render deployment).
 
 ---
 
