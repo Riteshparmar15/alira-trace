@@ -8,6 +8,7 @@
  */
 
 import { initVTracer, vectorize_rgba } from '../lib/vtracerBrowser';
+import { tryBrowserHybridVectorize } from './browserHybridEngine';
 import type { ConversionResponse, ConversionSettings } from '../types';
 
 let wasmReadyPromise: Promise<void> | null = null;
@@ -253,8 +254,10 @@ function postProcessSvg(rawSvg: string, w: number, h: number, s: ConversionSetti
   return out;
 }
 
-function inspectSvg(svg: string): { pathCount: number; nodeCount: number; palette: string[]; valid: boolean; hasRaster: boolean } {
+function inspectSvg(svg: string): { pathCount: number; nodeCount: number; gradientCount: number; palette: string[]; valid: boolean; hasRaster: boolean } {
   const pathMatches = svg.match(/<path\b[^>]*>/gi) ?? [];
+  const polyMatches = svg.match(/<polygon\b[^>]*>/gi) ?? [];
+  const gradMatches = svg.match(/<(?:linearGradient|radialGradient)\b/gi) ?? [];
   let nodeCount = 0;
   const cmdRe = /[MmLlHhVvCcSsQqTtAa]/g;
   for (const pm of pathMatches) {
@@ -269,11 +272,12 @@ function inspectSvg(svg: string): { pathCount: number; nodeCount: number; palett
   for (const hx of hexMatches) paletteSet.add(hx.toUpperCase());
 
   const hasRaster = /<image\b|data:image\/[a-zA-Z0-9.+-]+;base64,/i.test(svg);
-  const valid = /<svg\b/i.test(svg) && pathMatches.length > 0 && !hasRaster;
+  const valid = /<svg\b/i.test(svg) && (pathMatches.length + polyMatches.length) > 0 && !hasRaster;
 
   return {
-    pathCount: pathMatches.length,
+    pathCount: pathMatches.length + polyMatches.length,
     nodeCount,
+    gradientCount: gradMatches.length,
     palette: Array.from(paletteSet),
     valid,
     hasRaster,
@@ -320,34 +324,66 @@ export async function vectorizeInBrowser(
       ? Number(settings.color_mode)
       : undefined;
 
-  const rawSvg = vectorize_rgba(rgbaBytes, width, height, {
-    clustering: settings.color_mode === 'bw' ? 'bw' : 'color-cluster',
-    mode: settings.curve_mode,
-    hierarchical: settings.hierarchical,
-    filterSpeckle: usePreset ? Math.max(1, Math.round(9 - detail * 0.8)) : settings.filter_speckle,
-    colorPrecision: usePreset ? Math.min(8, Math.max(4, Math.round(3 + detail * 0.5))) : settings.color_precision,
-    layerDifference: usePreset ? Math.max(2, Math.round(32 - detail * 3.0)) : settings.layer_difference,
-    cornerThreshold: usePreset ? Math.round(70 - detail * 2.8) : settings.corner_threshold,
-    lengthThreshold: usePreset ? Math.max(1.8, Number((5.2 - detail * 0.34).toFixed(1))) : settings.length_threshold,
-    maxIterations: 12,
-    spliceThreshold: usePreset ? Math.round(56 - detail * 2.0) : settings.splice_threshold,
-    pathPrecision: usePreset ? (detail <= 8 ? 2 : 3) : settings.path_precision,
-    maxColors,
-    optimize: settings.optimize_svg ? 1 : 0,
-    binaryThreshold: settings.threshold,
-  });
+  // Run full Hybrid Geometry + Gradient Engine first when in full-colour spline mode!
+  let rawSvg: string | null = null;
+  let engineUsed = 'browser_vtracer_wasm';
+  let strategies: string[] = [];
+
+  if (
+    (settings.color_mode === 'original' || settings.color_mode === 'auto') &&
+    settings.curve_mode === 'spline' &&
+    (settings.reconstruct_gradients || settings.snap_geometry)
+  ) {
+    try {
+      const hybrid = tryBrowserHybridVectorize(imageData.data, width, height, {
+        reconstructGradients: settings.reconstruct_gradients,
+        snapGeometry: settings.snap_geometry,
+        detail,
+        preserveSolidBg: !settings.remove_background,
+      });
+      if (hybrid) {
+        rawSvg = hybrid.svg;
+        engineUsed = 'browser_hybrid_gradient_bezier';
+        strategies = ['On-Device Hybrid Engine', ...hybrid.strategies];
+      }
+    } catch {
+      rawSvg = null;
+    }
+  }
+
+  if (!rawSvg) {
+    rawSvg = vectorize_rgba(rgbaBytes, width, height, {
+      clustering: settings.color_mode === 'bw' ? 'bw' : 'color-cluster',
+      mode: settings.curve_mode,
+      hierarchical: settings.hierarchical,
+      filterSpeckle: usePreset ? Math.max(1, Math.round(9 - detail * 0.8)) : settings.filter_speckle,
+      colorPrecision: usePreset ? Math.min(8, Math.max(4, Math.round(3 + detail * 0.5))) : settings.color_precision,
+      layerDifference: usePreset ? Math.max(2, Math.round(32 - detail * 3.0)) : settings.layer_difference,
+      cornerThreshold: usePreset ? Math.round(70 - detail * 2.8) : settings.corner_threshold,
+      lengthThreshold: usePreset ? Math.max(1.8, Number((5.2 - detail * 0.34).toFixed(1))) : settings.length_threshold,
+      maxIterations: 12,
+      spliceThreshold: usePreset ? Math.round(56 - detail * 2.0) : settings.splice_threshold,
+      pathPrecision: usePreset ? (detail <= 8 ? 2 : 3) : settings.path_precision,
+      maxColors,
+      optimize: settings.optimize_svg ? 1 : 0,
+      binaryThreshold: settings.threshold,
+    });
+    strategies = [
+      'On-Device WebAssembly',
+      'Cubic Bézier Fitting',
+      settings.color_mode === 'bw' ? 'Binary Ink Thresholding' : 'High-Precision Colour Clustering',
+    ];
+  }
+
   const svg = postProcessSvg(rawSvg, width, height, settings);
   const info = inspectSvg(svg);
   const elapsedMs = Math.round(performance.now() - t0);
   const svgBytes = new TextEncoder().encode(svg).length;
   const now = Date.now() / 1000;
 
-  const strategies: string[] = [
-    'On-Device WebAssembly',
-    'Cubic Bézier Fitting',
-    settings.color_mode === 'bw' ? 'Binary Ink Thresholding' : 'High-Precision Colour Clustering',
-  ];
-  if (settings.remove_background) strategies.push('Background Removed');
+  if (settings.remove_background && !strategies.includes('Background Removed')) {
+    strategies.push('Background Removed');
+  }
 
   return {
     id: `local-${Math.random().toString(36).slice(2, 10)}`,
@@ -355,7 +391,7 @@ export async function vectorizeInBrowser(
     filename: file.name,
     status: 'completed',
     mode: settings.mode,
-    engine_used: 'browser_vtracer_wasm',
+    engine_used: engineUsed,
     strategies_applied: strategies,
     settings,
     analysis: {
@@ -401,7 +437,7 @@ export async function vectorizeInBrowser(
       element_counts: { path: info.pathCount },
       path_count: info.pathCount,
       node_count: info.nodeCount,
-      gradient_count: 0,
+      gradient_count: info.gradientCount,
       unique_colors: info.palette.length,
       width: settings.responsive ? null : String(width),
       height: settings.responsive ? null : String(height),
