@@ -1,8 +1,66 @@
 import React, { useState } from 'react';
 import { Check, ChevronDown, ChevronRight, Sliders, Sparkles } from 'lucide-react';
 import { useConverterStore } from '../../store/useConverterStore';
-import type { ColorMode } from '../../types';
+import type { ColorMode, ConversionMode } from '../../types';
 import { cn } from '../../utils/format';
+
+interface ModePreset {
+  id: ConversionMode;
+  label: string;
+  hint: string;
+  simplify: number;
+  watershed_detail: number;
+  max_colors: number | null;
+  color_mode: ColorMode;
+}
+
+const MODE_PRESETS: ModePreset[] = [
+  {
+    id: 'logo_precision',
+    label: 'Smooth Gradient',
+    hint: 'Metallic & shaded logos: exact circles, crisp edges & smooth PCA gradients.',
+    simplify: 1.5,
+    watershed_detail: 145,
+    max_colors: 24,
+    color_mode: 'original',
+  },
+  {
+    id: 'web_optimized',
+    label: 'Logo',
+    hint: 'Flat icons & marks: VTracer watershed stacked layers with clean edges.',
+    simplify: 1.2,
+    watershed_detail: 96,
+    max_colors: 12,
+    color_mode: 'original',
+  },
+  {
+    id: 'high_quality',
+    label: 'Illustration',
+    hint: 'Posters & multi-colour artwork: seamless overlapping cubic Bézier curves.',
+    simplify: 1.0,
+    watershed_detail: 160,
+    max_colors: 48,
+    color_mode: 'original',
+  },
+  {
+    id: 'ultra_precision',
+    label: 'Photo',
+    hint: 'Photographs & rich scenes: high-detail watershed segmentation, full colour.',
+    simplify: 1.0,
+    watershed_detail: 210,
+    max_colors: null,
+    color_mode: 'original',
+  },
+  {
+    id: 'artistic_vector',
+    label: 'Line Art',
+    hint: 'Sketches, scans & signatures: adaptive Bradley–Roth B&W spline tracing.',
+    simplify: 0.8,
+    watershed_detail: 128,
+    max_colors: null,
+    color_mode: 'bw',
+  },
+];
 
 const COLOR_MODES: { value: ColorMode; label: string }[] = [
   { value: 'original', label: 'Auto Full Colour + Gradients' },
@@ -132,6 +190,22 @@ export function LeftSidebar() {
   const result = useConverterStore((s) => s.result);
 
   const strategies = result?.strategies_applied ?? [];
+  const activeModeId: ConversionMode =
+    settings.mode === 'smart_auto' ? 'logo_precision' : settings.mode;
+  const activePreset = MODE_PRESETS.find((m) => m.id === activeModeId) ?? MODE_PRESETS[0];
+  const isSmoothGradient = activeModeId === 'logo_precision';
+  const isLineArt = activeModeId === 'artistic_vector' || settings.color_mode === 'bw';
+
+  const selectMode = (preset: ModePreset) => {
+    updateSettings({
+      mode: preset.id,
+      use_mode_preset: true,
+      simplify: preset.simplify,
+      watershed_detail: preset.watershed_detail,
+      max_colors: preset.max_colors,
+      color_mode: preset.color_mode,
+    });
+  };
 
   return (
     <aside className="thin-scroll h-full w-full overflow-y-auto border-r border-[#E4E4E7] bg-white dark:border-[#27272A] dark:bg-[#111113] lg:w-[280px] lg:shrink-0">
@@ -142,67 +216,42 @@ export function LeftSidebar() {
         </h2>
       </div>
 
-      {/* Two-Mode Precision Pipeline Selector */}
+      {/* 5-Mode Commercial Vectorization Pill Selector */}
       <div className="border-b border-[#E4E4E7] p-4 dark:border-[#27272A]">
-        <div className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#52525B] dark:text-[#A1A1AA]">
+        <div className="mb-2.5 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#52525B] dark:text-[#A1A1AA]">
           <Sparkles className="h-3.5 w-3.5 text-[#635BFF]" />
           <span>Vectorization Mode</span>
         </div>
 
-        <div className="space-y-2">
-          <button
-            type="button"
-            onClick={() => updateSettings({ mode: 'logo_precision', use_mode_preset: true })}
-            className={cn(
-              'w-full rounded-xl border p-3 text-left transition-all',
-              settings.mode !== 'high_quality'
-                ? 'border-[#635BFF] bg-[#635BFF]/[0.07] dark:bg-[#635BFF]/15'
-                : 'border-[#E4E4E7] bg-[#FAFAFA] hover:border-[#D4D4D8] dark:border-[#27272A] dark:bg-[#18181B]',
-            )}
-          >
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-[#18181B] dark:text-white">
-                Logo / Geometric Precision
-              </span>
-              {settings.mode !== 'high_quality' && (
-                <span className="rounded bg-[#635BFF] px-1.5 py-0.5 text-[9px] font-semibold text-white">
-                  Active
-                </span>
-              )}
-            </div>
-            <p className="mt-1 text-[10px] leading-snug text-[#71717A] dark:text-[#A1A1AA]">
-              Sub-pixel upscale, fringe cleanup, exact circles, straight edges &amp; smooth gradients.
-            </p>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => updateSettings({ mode: 'high_quality', use_mode_preset: true })}
-            className={cn(
-              'w-full rounded-xl border p-3 text-left transition-all',
-              settings.mode === 'high_quality'
-                ? 'border-[#635BFF] bg-[#635BFF]/[0.07] dark:bg-[#635BFF]/15'
-                : 'border-[#E4E4E7] bg-[#FAFAFA] hover:border-[#D4D4D8] dark:border-[#27272A] dark:bg-[#18181B]',
-            )}
-          >
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-[#18181B] dark:text-white">
-                Full Color Illustration
-              </span>
-              {settings.mode === 'high_quality' && (
-                <span className="rounded bg-[#635BFF] px-1.5 py-0.5 text-[9px] font-semibold text-white">
-                  Active
-                </span>
-              )}
-            </div>
-            <p className="mt-1 text-[10px] leading-snug text-[#71717A] dark:text-[#A1A1AA]">
-              Multi-layer VTracer cubic Bézier splines for photos, posters &amp; rich artwork.
-            </p>
-          </button>
+        <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="Vectorization mode">
+          {MODE_PRESETS.map((preset) => {
+            const active = activeModeId === preset.id;
+            return (
+              <button
+                key={preset.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => selectMode(preset)}
+                className={cn(
+                  'rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-all',
+                  active
+                    ? 'border-[#635BFF] bg-[#635BFF] text-white shadow-sm'
+                    : 'border-[#E4E4E7] bg-[#FAFAFA] text-[#3F3F46] hover:border-[#635BFF]/50 hover:text-[#18181B] dark:border-[#27272A] dark:bg-[#18181B] dark:text-[#D4D4D8] dark:hover:text-white',
+                )}
+              >
+                {preset.label}
+              </button>
+            );
+          })}
         </div>
 
+        <p className="mt-2.5 rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] px-2.5 py-2 text-[10px] leading-snug text-[#52525B] dark:border-[#27272A] dark:bg-[#18181B] dark:text-[#A1A1AA]">
+          {activePreset.hint}
+        </p>
+
         {strategies.length > 0 && (
-          <div className="mt-3 flex flex-wrap gap-1">
+          <div className="mt-2.5 flex flex-wrap gap-1">
             {strategies.map((s) => (
               <span
                 key={s}
@@ -215,31 +264,96 @@ export function LeftSidebar() {
           </div>
         )}
 
-        <div className="mt-4">
-          <div className="mb-1.5 flex items-center justify-between text-xs">
-            <span className="font-semibold text-[#18181B] dark:text-white">Accuracy / Detail</span>
-            <span className="rounded bg-[#635BFF]/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#635BFF]">
-              {accuracyLabel(settings.detail_level)} ({settings.detail_level}/10)
-            </span>
-          </div>
-          <input
-            type="range"
-            min={1}
-            max={10}
-            step={1}
-            value={settings.detail_level}
-            onChange={(e) =>
-              updateSettings({
-                detail_level: Number(e.target.value),
-                use_mode_preset: true,
-              })
-            }
-            className="alira-slider"
+        {/* Primary Fine-Tune Sliders */}
+        <div className="mt-4 space-y-3.5">
+          {isSmoothGradient && (
+            <div>
+              <div className="mb-1.5 flex items-center justify-between text-xs">
+                <span className="font-semibold text-[#18181B] dark:text-white">Accuracy / Detail</span>
+                <span className="rounded bg-[#635BFF]/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#635BFF]">
+                  {accuracyLabel(settings.detail_level)} ({settings.detail_level}/10)
+                </span>
+              </div>
+              <input
+                type="range"
+                min={1}
+                max={10}
+                step={1}
+                value={settings.detail_level}
+                onChange={(e) =>
+                  updateSettings({
+                    detail_level: Number(e.target.value),
+                    use_mode_preset: true,
+                  })
+                }
+                className="alira-slider"
+              />
+              <div className="mt-1 flex justify-between text-[10px] text-[#71717A]">
+                <span>Smaller SVG</span>
+                <span>Maximum Match</span>
+              </div>
+            </div>
+          )}
+
+          <SliderField
+            label="Curve Smoothness"
+            value={settings.simplify}
+            min={0.5}
+            max={2.5}
+            step={0.1}
+            onChange={(v) => updateSettings({ simplify: v })}
           />
-          <div className="mt-1 flex justify-between text-[10px] text-[#71717A]">
-            <span>Smaller SVG</span>
-            <span>Maximum Match</span>
-          </div>
+
+          {!isLineArt && (
+            <SliderField
+              label="Detail Level"
+              value={settings.watershed_detail}
+              min={64}
+              max={220}
+              step={4}
+              onChange={(v) => updateSettings({ watershed_detail: v })}
+            />
+          )}
+
+          {!isLineArt && (
+            <div>
+              <div className="mb-1.5 flex items-center justify-between text-xs">
+                <span className="font-medium text-[#3F3F46] dark:text-[#D4D4D8]">Max Colors</span>
+                <div className="flex items-center gap-1.5">
+                  {settings.max_colors !== null && (
+                    <span className="font-mono text-[11px] text-[#71717A] dark:text-[#A1A1AA]">
+                      {settings.max_colors}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateSettings({
+                        max_colors: settings.max_colors === null ? activePreset.max_colors ?? 24 : null,
+                      })
+                    }
+                    className={cn(
+                      'rounded border px-1.5 py-0.5 text-[9px] font-semibold transition-colors',
+                      settings.max_colors === null
+                        ? 'border-[#635BFF] bg-[#635BFF] text-white'
+                        : 'border-[#E4E4E7] text-[#71717A] hover:border-[#635BFF]/50 dark:border-[#27272A]',
+                    )}
+                  >
+                    Auto
+                  </button>
+                </div>
+              </div>
+              <input
+                type="range"
+                min={4}
+                max={128}
+                step={4}
+                value={settings.max_colors ?? 48}
+                onChange={(e) => updateSettings({ max_colors: Number(e.target.value) })}
+                className="alira-slider"
+              />
+            </div>
+          )}
         </div>
       </div>
 
@@ -267,7 +381,7 @@ export function LeftSidebar() {
           </select>
         </div>
 
-        {(settings.color_mode === 'bw' || settings.color_mode === 'single') && (
+        {(settings.color_mode === 'bw' || settings.color_mode === 'single' || isLineArt) && (
           <SliderField
             label="Ink Threshold"
             value={settings.threshold}
@@ -289,19 +403,23 @@ export function LeftSidebar() {
           </div>
         )}
 
-        <ToggleRow
-          label="Preserve Smooth Gradients"
-          hint="PCA multi-stop metallic & fade fills"
-          checked={settings.reconstruct_gradients}
-          onChange={(v) => updateSettings({ reconstruct_gradients: v, use_mode_preset: true })}
-        />
+        {isSmoothGradient && (
+          <>
+            <ToggleRow
+              label="Preserve Smooth Gradients"
+              hint="PCA multi-stop metallic & fade fills"
+              checked={settings.reconstruct_gradients}
+              onChange={(v) => updateSettings({ reconstruct_gradients: v, use_mode_preset: true })}
+            />
 
-        <ToggleRow
-          label="Snap Exact Circles"
-          hint="Mathematically crisp rings & dots"
-          checked={settings.snap_geometry}
-          onChange={(v) => updateSettings({ snap_geometry: v, use_mode_preset: true })}
-        />
+            <ToggleRow
+              label="Snap Exact Circles"
+              hint="Mathematically crisp rings & dots"
+              checked={settings.snap_geometry}
+              onChange={(v) => updateSettings({ snap_geometry: v, use_mode_preset: true })}
+            />
+          </>
+        )}
 
         <ToggleRow
           label="Remove Background"
@@ -372,7 +490,7 @@ export function LeftSidebar() {
         <SliderField label="Colour Precision" value={settings.color_precision} min={1} max={8} onChange={(v) => updateSettings({ color_precision: v })} />
         <SliderField label="Layer Difference" value={settings.layer_difference} min={1} max={96} onChange={(v) => updateSettings({ layer_difference: v })} />
         <SliderField label="Corner Threshold" value={settings.corner_threshold} min={0} max={180} unit="°" onChange={(v) => updateSettings({ corner_threshold: v })} />
-        <SliderField label="Curve Smoothness" value={settings.length_threshold} min={1} max={12} step={0.5} onChange={(v) => updateSettings({ length_threshold: v })} />
+        <SliderField label="Length Threshold" value={settings.length_threshold} min={1} max={12} step={0.5} onChange={(v) => updateSettings({ length_threshold: v })} />
         <SliderField label="Decimal Precision" value={settings.path_precision} min={0} max={4} unit="dp" onChange={(v) => updateSettings({ path_precision: v })} />
       </Section>
     </aside>

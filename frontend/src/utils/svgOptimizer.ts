@@ -1,16 +1,12 @@
 /**
- * Stage 4 — Client-Side SVG Optimizer & Semantic Cleanup.
+ * Stage 4 — Commercial SVGO Multipass Optimizer & Geometry Stats.
  *
- * Ensures every downloaded SVG is compact, clean, editable in Figma/Illustrator,
- * and free of redundant transforms, empty paths, comments, or excessive decimals:
- *  - Strips XML declarations & generator comments
- *  - Rounds all path/polygon coordinates cleanly to 2 decimal places (supports `.33` leading dots!)
- *  - Strips empty / zero-area `<path>` elements
- *  - Strips redundant `transform="translate(0,0)"` attributes
- *  - Ensures crisp `viewBox="0 0 W H"` (normalized back to original image dimensions!)
- *  - Wraps vector content cleanly in semantic `<g id="alira-artwork">`
- *  - Accurately computes Path Count, Node Count, Gradient Count, Palette, and Output KB
+ * Uses official `svgo/browser` (`multipass: true`) with safe overrides so
+ * `<linearGradient>`, `<radialGradient>`, `<clipPath>`, and `viewBox` remain intact
+ * while stripping redundant transforms, unused defs, metadata, and extra decimals.
  */
+
+import { optimize as svgoOptimize } from 'svgo/browser';
 
 const NUM_RE = /-?(?:\d+\.\d{3,}|\.\d{3,})/g;
 
@@ -51,89 +47,76 @@ export function cleanupAndOptimizeSvg(
   const precision = Math.max(0, Math.min(4, options.precision ?? 2));
   const responsive = options.responsive ?? true;
   const removeMetadata = options.removeMetadata ?? true;
-  const semanticLayers = options.semanticLayers ?? true;
 
   let out = rawSvg.trim();
 
-  // 1. Strip XML declaration, comments, and editor metadata
-  if (removeMetadata) {
-    out = out
-      .replace(/<\?xml[^>]*\?>\s*/gi, '')
-      .replace(/<!--[\s\S]*?-->\s*/g, '')
-      .replace(/<metadata\b[\s\S]*?<\/metadata>/gi, '');
-  }
-
-  // 2. Remove redundant zero-offset transforms
-  out = out.replace(/\s+transform="translate\(\s*0(?:\.0+)?\s*,\s*0(?:\.0+)?\s*\)"/gi, '');
-
-  // 3. Remove empty / zero-length paths
-  out = out.replace(/<path\b[^>]*\bd="\s*(?:[Mm][\d.,\s+-]+[Zz]?\s*)?"[^>]*\/?>/gi, (match) => {
-    // Only drop if it literally has no drawing commands beyond M/Z
-    const dm = match.match(/\bd="([^"]*)"/);
-    if (!dm) return '';
-    const d = dm[1].trim();
-    if (!d) return '';
-    if (/[LlHhVvCcSsQqTtAa]/.test(d)) return match;
-    return '';
-  });
-
-  // 4. Round long floating-point decimals inside path `d` and polygon `points`
-  out = out.replace(/(\bd=")([^"]+)(")/g, (_m, pre, val, post) => `${pre}${roundDecimals(val, precision)}${post}`);
-  out = out.replace(/(\bpoints=")([^"]+)(")/g, (_m, pre, val, post) => `${pre}${roundDecimals(val, precision)}${post}`);
-
-  // 5. Ensure clean SVG root with explicit viewBox and responsive dimensions
+  // Ensure root SVG carries clean viewBox before SVGO runs
   out = out.replace(/<svg\b[^>]*>/i, (tag) => {
     let next = tag;
     if (!/xmlns=/i.test(next)) {
       next = next.replace(/^<svg/i, '<svg xmlns="http://www.w3.org/2000/svg"');
     }
-    if (/viewBox=/i.test(next)) {
-      next = next.replace(/viewBox="[^"]*"/i, `viewBox="0 0 ${origWidth} ${origHeight}"`);
-    } else {
+    if (!/viewBox=/i.test(next)) {
       next = next.replace(/>$/, ` viewBox="0 0 ${origWidth} ${origHeight}">`);
-    }
-    if (responsive) {
-      next = next.replace(/\s+width="[^"]*"/gi, '').replace(/\s+height="[^"]*"/gi, '');
-    } else {
-      if (/\bwidth=/i.test(next)) next = next.replace(/\bwidth="[^"]*"/i, `width="${origWidth}"`);
-      else next = next.replace(/>$/, ` width="${origWidth}">`);
-      if (/\bheight=/i.test(next)) next = next.replace(/\bheight="[^"]*"/i, `height="${origHeight}"`);
-      else next = next.replace(/>$/, ` height="${origHeight}">`);
     }
     return next;
   });
 
-  // 6. Optional semantic `<g id="alira-artwork">` layer wrapper (keeps `<defs>` outside!)
-  if (semanticLayers && !out.includes('id="alira-artwork"')) {
-    const defsMatch = out.match(/<defs\b[\s\S]*?<\/defs>/i);
-    if (defsMatch) {
-      const defs = defsMatch[0];
-      const openEnd = out.indexOf('>') + 1;
-      const closeStart = out.lastIndexOf('</svg>');
-      if (openEnd > 0 && closeStart > openEnd) {
-        const rootOpen = out.slice(0, openEnd);
-        const inner = out.slice(openEnd, closeStart).replace(defs, '').trim();
-        out = `${rootOpen}${defs}<g id="alira-artwork">${inner}</g></svg>`;
-      }
-    } else {
-      const openEnd = out.indexOf('>') + 1;
-      const closeStart = out.lastIndexOf('</svg>');
-      if (openEnd > 0 && closeStart > openEnd) {
-        const rootOpen = out.slice(0, openEnd);
-        const inner = out.slice(openEnd, closeStart).trim();
-        out = `${rootOpen}<g id="alira-artwork">${inner}</g></svg>`;
-      }
+  // Run official SVGO multipass optimization in the browser
+  try {
+    const svgoRes = svgoOptimize(out, {
+      multipass: true,
+      js2svg: {
+        pretty: Boolean(options.prettyPrint && !options.minify),
+        indent: 2,
+      },
+      plugins: [
+        {
+          name: 'preset-default',
+          params: {
+            overrides: {
+              removeViewBox: false,
+              cleanupIds: false, // Preserve gradient & clipPath IDs reliably
+              cleanupNumericValues: { floatPrecision: precision },
+              convertPathData: { floatPrecision: precision },
+            },
+          },
+        },
+        ...(responsive ? (['removeDimensions'] as const) : []),
+      ],
+    });
+    if (svgoRes?.data && svgoRes.data.includes('<svg')) {
+      out = svgoRes.data;
+    }
+  } catch {
+    // Graceful fallback regex cleanup if SVGO encounters unusual markup
+    if (removeMetadata) {
+      out = out
+        .replace(/<\?xml[^>]*\?>\s*/gi, '')
+        .replace(/<!--[\s\S]*?-->\s*/g, '')
+        .replace(/<metadata\b[\s\S]*?<\/metadata>/gi, '');
+    }
+    out = out.replace(/\s+transform="translate\(\s*0(?:\.0+)?\s*,\s*0(?:\.0+)?\s*\)"/gi, '');
+    out = out.replace(/(\bd=")([^"]+)(")/g, (_m, pre, val, post) => `${pre}${roundDecimals(val, precision)}${post}`);
+    out = out.replace(/(\bpoints=")([^"]+)(")/g, (_m, pre, val, post) => `${pre}${roundDecimals(val, precision)}${post}`);
+    if (options.minify) {
+      out = out.replace(/>\s+</g, '><').replace(/\s{2,}/g, ' ').trim();
     }
   }
 
-  // 7. Minify or format whitespace
-  if (options.minify) {
-    out = out.replace(/>\s+</g, '><').replace(/\s{2,}/g, ' ').trim();
-  } else if (options.prettyPrint) {
-    out = out.replace(/></g, '>\n<');
+  // Ensure explicit non-responsive dimensions if user requested fixed size
+  if (!responsive) {
+    out = out.replace(/<svg\b[^>]*>/i, (tag) => {
+      let next = tag;
+      if (/\bwidth=/i.test(next)) next = next.replace(/\bwidth="[^"]*"/i, `width="${origWidth}"`);
+      else next = next.replace(/>$/, ` width="${origWidth}">`);
+      if (/\bheight=/i.test(next)) next = next.replace(/\bheight="[^"]*"/i, `height="${origHeight}"`);
+      else next = next.replace(/>$/, ` height="${origHeight}">`);
+      return next;
+    });
   }
 
-  // 8. Compute genuine element & geometry statistics
+  // Compute genuine element & geometry statistics
   const pathMatches = out.match(/<path\b[^>]*>/gi) ?? [];
   const circleMatches = out.match(/<circle\b[^>]*>/gi) ?? [];
   const polyMatches = out.match(/<polygon\b[^>]*>/gi) ?? [];
@@ -156,8 +139,17 @@ export function cleanupAndOptimizeSvg(
   }
 
   const paletteSet = new Set<string>();
-  const hexMatches = out.match(/#(?:[0-9a-fA-F]{6})\b/g) ?? [];
-  for (const hx of hexMatches) paletteSet.add(hx.toUpperCase());
+  const hexMatches = out.match(/#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{3})\b/g) ?? [];
+  for (const hx of hexMatches) {
+    const up = hx.toUpperCase();
+    paletteSet.add(up.length === 4 ? `#${up[1]}${up[1]}${up[2]}${up[2]}${up[3]}${up[3]}` : up);
+  }
+  // SVG default fill is #000000 when SVGO strips explicit black fills
+  const hasBlackDefaultPath =
+    pathMatches.some((pm) => !/\bfill=/i.test(pm)) && !/<g\b[^>]*\bfill=/i.test(out);
+  if (hasBlackDefaultPath || (pathMatches.length > 0 && paletteSet.size === 0)) {
+    paletteSet.add('#000000');
+  }
 
   const hasRaster = /<image\b|data:image\/[a-zA-Z0-9.+-]+;base64,/i.test(out);
   const primitiveCount = pathMatches.length + circleMatches.length + polyMatches.length;

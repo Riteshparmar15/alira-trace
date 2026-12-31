@@ -42,6 +42,9 @@ export interface ConversionSettings {
   splice_threshold: number;
   path_precision: number;
   curve_mode: 'spline' | 'polygon' | 'pixel';
+  simplify: number;
+  watershed_detail: number;
+  max_colors: number | null;
   brightness: number;
   contrast: number;
   sharpness: number;

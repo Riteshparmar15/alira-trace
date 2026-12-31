@@ -147,6 +147,12 @@ export function RightSidebar() {
               ))}
             </div>
             <div className="mt-2.5 flex items-center justify-between text-[11px] text-[#71717A]">
+              <span>Engine</span>
+              <span className="truncate pl-2 font-mono text-[10px] font-medium text-[#18181B] dark:text-[#E4E4E7]" title={result.engine_used}>
+                {result.engine_used}
+              </span>
+            </div>
+            <div className="mt-1 flex items-center justify-between text-[11px] text-[#71717A]">
               <span>Dimensions</span>
               <span className="font-mono text-[#18181B] dark:text-[#E4E4E7]">
                 {result.stats.width} × {result.stats.height}px

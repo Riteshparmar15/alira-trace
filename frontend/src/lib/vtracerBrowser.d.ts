@@ -17,6 +17,9 @@ export interface VTracerOptions {
   optimize?: number;
   binaryThreshold?: number;
   adaptive?: boolean;
+  adaptiveWindow?: number;
+  adaptiveT?: number;
+  watershedDetail?: number;
 }
 
 export function initVTracer(wasmUrl: string): Promise<unknown>;

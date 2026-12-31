@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
+  Check,
+  Copy,
   Download,
   PanelLeft,
   PanelRight,
@@ -48,6 +50,7 @@ export function ConverterPage() {
   const [leftOpen, setLeftOpen] = useState(true);
   const [rightOpen, setRightOpen] = useState(true);
   const [mobilePanel, setMobilePanel] = useState<'none' | 'left' | 'right'>('none');
+  const [copiedSvg, setCopiedSvg] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -146,6 +149,14 @@ export function ConverterPage() {
     if (!result) return;
     const base = result.filename.replace(/\.[^/.]+$/, '') || 'alira-trace';
     triggerDownload(result.svg, `${base}.svg`, 'image/svg+xml');
+  };
+
+  const handleCopySvg = () => {
+    if (!result?.svg) return;
+    void navigator.clipboard.writeText(result.svg).then(() => {
+      setCopiedSvg(true);
+      setTimeout(() => setCopiedSvg(false), 1800);
+    });
   };
 
   if (!sourceFile) {
@@ -323,7 +334,7 @@ export function ConverterPage() {
           </button>
         </div>
 
-        {/* Live Status Pill */}
+        {/* Live Telemetry Bar */}
         {result && !isConverting && (
           <div className="hidden items-center gap-2 font-mono text-[11px] text-[#71717A] md:flex">
             {measuredAccuracy && (
@@ -331,13 +342,16 @@ export function ConverterPage() {
                 {measuredAccuracy.pixelMatchPct.toFixed(1)}% match
               </span>
             )}
-            <span>{formatBytes(result.stats.svg_size_bytes)}</span>
-            <span>·</span>
+            <span className="hidden rounded bg-[#F4F4F5] px-1.5 py-0.5 text-[10px] text-[#52525B] dark:bg-[#18181B] dark:text-[#A1A1AA] xl:inline">
+              {result.engine_used}
+            </span>
             <span>{result.stats.path_count} paths</span>
+            <span>·</span>
+            <span>{formatBytes(result.stats.svg_size_bytes)}</span>
             {result.validation.gradient_count > 0 && (
               <>
                 <span>·</span>
-                <span>{result.validation.gradient_count} gradients</span>
+                <span>{result.validation.gradient_count} grad</span>
               </>
             )}
           </div>
@@ -355,6 +369,16 @@ export function ConverterPage() {
           >
             <RefreshCw className={cn('h-3.5 w-3.5', isConverting && 'animate-spin')} />
             <span className="hidden sm:inline">{isConverting ? 'Tracing…' : 'Reconvert'}</span>
+          </button>
+          <button
+            type="button"
+            disabled={!result}
+            onClick={handleCopySvg}
+            title="Copy clean SVG markup to clipboard"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] px-3 py-1.5 text-xs font-medium text-[#18181B] hover:border-[#635BFF]/50 disabled:opacity-50 dark:border-[#27272A] dark:bg-[#18181B] dark:text-white"
+          >
+            {copiedSvg ? <Check className="h-3.5 w-3.5 text-[#16A34A]" /> : <Copy className="h-3.5 w-3.5" />}
+            <span className="hidden sm:inline">{copiedSvg ? 'Copied!' : 'Copy SVG'}</span>
           </button>
           <button
             type="button"
