@@ -7,12 +7,13 @@ import {
   Minimize2,
   MoveHorizontal,
   PenTool,
+  Search,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
 import { useConverterStore } from '../../store/useConverterStore';
 import type { CanvasBackground, PreviewMode } from '../../types';
-import { cn } from '../../utils/format';
+import { cn, formatBytes } from '../../utils/format';
 
 export function PreviewCanvas() {
   const sourcePreviewUrl = useConverterStore((s) => s.sourcePreviewUrl);
@@ -37,6 +38,8 @@ export function PreviewCanvas() {
   const panStart = useRef({ x: 0, y: 0, ox: 0, oy: 0 });
   const [isDraggingSlider, setIsDraggingSlider] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [loupeEnabled, setLoupeEnabled] = useState(false);
+  const [loupePos, setLoupePos] = useState<{ x: number; y: number; rx: number; ry: number } | null>(null);
 
   const bgClass =
     canvasBackground === 'checkerboard'
@@ -141,12 +144,31 @@ export function PreviewCanvas() {
           })}
         </div>
 
-        {/* Center Options: Outline & Background */}
+        {/* Center Options: Outline, 400% Edge Loupe & Background */}
         <div className="flex items-center gap-1.5">
           <button
             type="button"
+            onClick={() => {
+              const next = !loupeEnabled;
+              setLoupeEnabled(next);
+              if (next && previewMode === 'split') setPreviewMode('slider');
+            }}
+            title="Toggle 400% Edge Inspector loupe (Original vs SVG)"
+            className={cn(
+              'inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors',
+              loupeEnabled
+                ? 'border-[#635BFF] bg-[#635BFF] text-white shadow-sm'
+                : 'border-[#E4E4E7] bg-white text-[#52525B] hover:border-[#D4D4D8] dark:border-[#27272A] dark:bg-[#18181B] dark:text-[#A1A1AA]',
+            )}
+          >
+            <Search className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">400% Loupe</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setOutlineMode(!outlineMode)}
-            title="Toggle SVG wireframe / outline mode"
+            title="Toggle SVG wireframe / outline mode (O)"
             className={cn(
               'inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors',
               outlineMode
@@ -157,6 +179,12 @@ export function PreviewCanvas() {
             <Grid className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">Outline</span>
           </button>
+
+          {result && (
+            <span className="hidden rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] px-2 py-1 font-mono text-[10px] font-medium text-[#52525B] dark:border-[#27272A] dark:bg-[#18181B] dark:text-[#A1A1AA] xl:inline">
+              {result.stats.path_count} paths · {formatBytes(result.stats.svg_size_bytes)}
+            </span>
+          )}
 
           <div className="flex items-center gap-1 rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] px-1.5 py-1 dark:border-[#27272A] dark:bg-[#18181B]">
             {backgrounds.map((b) => (
@@ -297,8 +325,17 @@ export function PreviewCanvas() {
         ) : (
           <div
             ref={stageRef}
+            onPointerMove={(e) => {
+              if (!loupeEnabled || !stageRef.current) return;
+              const rect = stageRef.current.getBoundingClientRect();
+              const x = e.clientX - rect.left;
+              const y = e.clientY - rect.top;
+              setLoupePos({ x, y, rx: x / rect.width, ry: y / rect.height });
+            }}
+            onPointerLeave={() => setLoupePos(null)}
             className={cn(
               'relative overflow-hidden rounded-2xl border border-[#E4E4E7] shadow-elevated dark:border-[#27272A]',
+              loupeEnabled && 'cursor-crosshair',
               bgClass,
             )}
             style={{ ...bgStyle, width: boxW, height: boxH }}
@@ -362,6 +399,64 @@ export function PreviewCanvas() {
                   Vector SVG
                 </span>
               </>
+            )}
+
+            {/* 400% Edge Inspector Split Loupe (Left: Original Raster | Right: Generated SVG) */}
+            {loupeEnabled && loupePos && result?.svg && sourcePreviewUrl && (
+              <div
+                className={cn(
+                  'pointer-events-none absolute z-30 h-[210px] w-[210px] overflow-hidden rounded-full border-2 border-[#635BFF] shadow-2xl',
+                  bgClass,
+                )}
+                style={{
+                  ...bgStyle,
+                  left: loupePos.x - 105,
+                  top: loupePos.y - 105,
+                }}
+              >
+                {/* Left half: Original Raster at 400% */}
+                <div className="absolute inset-0" style={{ clipPath: 'inset(0 50% 0 0)' }}>
+                  <img
+                    src={sourcePreviewUrl}
+                    alt=""
+                    draggable={false}
+                    style={{
+                      position: 'absolute',
+                      width: boxW * 4,
+                      height: boxH * 4,
+                      maxWidth: 'none',
+                      left: 105 - loupePos.rx * boxW * 4,
+                      top: 105 - loupePos.ry * boxH * 4,
+                      objectFit: 'contain',
+                    }}
+                  />
+                </div>
+                {/* Right half: Vector SVG at 400% */}
+                <div className="absolute inset-0" style={{ clipPath: 'inset(0 0 0 50%)' }}>
+                  <div
+                    className={cn('svg-preview-container', outlineMode && 'svg-outline-mode')}
+                    style={{
+                      position: 'absolute',
+                      width: boxW * 4,
+                      height: boxH * 4,
+                      left: 105 - loupePos.rx * boxW * 4,
+                      top: 105 - loupePos.ry * boxH * 4,
+                    }}
+                    dangerouslySetInnerHTML={{ __html: result.svg }}
+                  />
+                </div>
+                {/* Center divider + labels */}
+                <div className="absolute top-0 bottom-0 left-1/2 w-[1.5px] -translate-x-1/2 bg-[#635BFF]" />
+                <span className="absolute top-2.5 left-1/2 -translate-x-1/2 rounded-full bg-black/75 px-2 py-0.5 font-mono text-[9px] font-semibold text-white">
+                  400%
+                </span>
+                <span className="absolute bottom-4 left-8 rounded bg-black/75 px-1.5 py-0.5 text-[8px] font-semibold uppercase text-white">
+                  Raster
+                </span>
+                <span className="absolute bottom-4 right-8 rounded bg-[#635BFF]/95 px-1.5 py-0.5 text-[8px] font-semibold uppercase text-white">
+                  SVG
+                </span>
+              </div>
             )}
           </div>
         )}

@@ -142,31 +142,78 @@ export function LeftSidebar() {
         </h2>
       </div>
 
-      {/* Unified All-in-One Engine Status Card */}
+      {/* Two-Mode Precision Pipeline Selector */}
       <div className="border-b border-[#E4E4E7] p-4 dark:border-[#27272A]">
-        <div className="rounded-xl border border-[#635BFF]/30 bg-[#635BFF]/[0.06] p-3 dark:bg-[#635BFF]/10">
-          <div className="flex items-center gap-1.5 text-xs font-semibold text-[#18181B] dark:text-white">
-            <Sparkles className="h-3.5 w-3.5 text-[#635BFF]" />
-            <span>All-in-One Auto Precision</span>
-          </div>
-          <p className="mt-1 text-[11px] leading-relaxed text-[#52525B] dark:text-[#A1A1AA]">
-            Automatically combines geometry snapping, smooth gradients, and cubic Bézier tracing for your image.
-          </p>
-
-          {strategies.length > 0 && (
-            <div className="mt-2.5 flex flex-wrap gap-1">
-              {strategies.map((s) => (
-                <span
-                  key={s}
-                  className="inline-flex items-center gap-1 rounded-md border border-[#635BFF]/20 bg-white/90 px-1.5 py-0.5 text-[10px] font-medium text-[#3F3F46] dark:bg-[#18181B] dark:text-[#E4E4E7]"
-                >
-                  <Check className="h-2.5 w-2.5 text-[#16A34A]" />
-                  {s}
-                </span>
-              ))}
-            </div>
-          )}
+        <div className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#52525B] dark:text-[#A1A1AA]">
+          <Sparkles className="h-3.5 w-3.5 text-[#635BFF]" />
+          <span>Vectorization Mode</span>
         </div>
+
+        <div className="space-y-2">
+          <button
+            type="button"
+            onClick={() => updateSettings({ mode: 'logo_precision', use_mode_preset: true })}
+            className={cn(
+              'w-full rounded-xl border p-3 text-left transition-all',
+              settings.mode !== 'high_quality'
+                ? 'border-[#635BFF] bg-[#635BFF]/[0.07] dark:bg-[#635BFF]/15'
+                : 'border-[#E4E4E7] bg-[#FAFAFA] hover:border-[#D4D4D8] dark:border-[#27272A] dark:bg-[#18181B]',
+            )}
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold text-[#18181B] dark:text-white">
+                Logo / Geometric Precision
+              </span>
+              {settings.mode !== 'high_quality' && (
+                <span className="rounded bg-[#635BFF] px-1.5 py-0.5 text-[9px] font-semibold text-white">
+                  Active
+                </span>
+              )}
+            </div>
+            <p className="mt-1 text-[10px] leading-snug text-[#71717A] dark:text-[#A1A1AA]">
+              Sub-pixel upscale, fringe cleanup, exact circles, straight edges &amp; smooth gradients.
+            </p>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => updateSettings({ mode: 'high_quality', use_mode_preset: true })}
+            className={cn(
+              'w-full rounded-xl border p-3 text-left transition-all',
+              settings.mode === 'high_quality'
+                ? 'border-[#635BFF] bg-[#635BFF]/[0.07] dark:bg-[#635BFF]/15'
+                : 'border-[#E4E4E7] bg-[#FAFAFA] hover:border-[#D4D4D8] dark:border-[#27272A] dark:bg-[#18181B]',
+            )}
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold text-[#18181B] dark:text-white">
+                Full Color Illustration
+              </span>
+              {settings.mode === 'high_quality' && (
+                <span className="rounded bg-[#635BFF] px-1.5 py-0.5 text-[9px] font-semibold text-white">
+                  Active
+                </span>
+              )}
+            </div>
+            <p className="mt-1 text-[10px] leading-snug text-[#71717A] dark:text-[#A1A1AA]">
+              Multi-layer VTracer cubic Bézier splines for photos, posters &amp; rich artwork.
+            </p>
+          </button>
+        </div>
+
+        {strategies.length > 0 && (
+          <div className="mt-3 flex flex-wrap gap-1">
+            {strategies.map((s) => (
+              <span
+                key={s}
+                className="inline-flex items-center gap-1 rounded-md border border-[#E4E4E7] bg-[#FAFAFA] px-1.5 py-0.5 text-[10px] font-medium text-[#3F3F46] dark:border-[#27272A] dark:bg-[#18181B] dark:text-[#E4E4E7]"
+              >
+                <Check className="h-2.5 w-2.5 text-[#16A34A]" />
+                {s}
+              </span>
+            ))}
+          </div>
+        )}
 
         <div className="mt-4">
           <div className="mb-1.5 flex items-center justify-between text-xs">
@@ -243,8 +290,8 @@ export function LeftSidebar() {
         )}
 
         <ToggleRow
-          label="Reconstruct Gradients"
-          hint="Smooth metallic & colour fades"
+          label="Preserve Smooth Gradients"
+          hint="PCA multi-stop metallic & fade fills"
           checked={settings.reconstruct_gradients}
           onChange={(v) => updateSettings({ reconstruct_gradients: v, use_mode_preset: true })}
         />

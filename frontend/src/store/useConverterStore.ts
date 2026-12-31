@@ -9,7 +9,7 @@ import type {
 import type { MeasuredAccuracy } from '../utils/quality';
 
 export const DEFAULT_SETTINGS: ConversionSettings = {
-  mode: 'smart_auto',
+  mode: 'logo_precision',
   use_mode_preset: true,
   color_mode: 'original',
   hierarchical: 'stacked',
@@ -18,10 +18,10 @@ export const DEFAULT_SETTINGS: ConversionSettings = {
   detail_level: 8,
   filter_speckle: 3,
   color_precision: 7,
-  layer_difference: 11,
-  corner_threshold: 52,
-  length_threshold: 3.1,
-  splice_threshold: 44,
+  layer_difference: 8,
+  corner_threshold: 60,
+  length_threshold: 3.2,
+  splice_threshold: 45,
   path_precision: 2,
   curve_mode: 'spline',
   brightness: 0,
@@ -193,7 +193,7 @@ export const useConverterStore = create<ConverterState>((set, get) => ({
     const next: ConversionSettings = {
       ...current,
       ...patch,
-      mode: 'smart_auto',
+      mode: patch.mode ?? current.mode,
       use_mode_preset: isGranularOverride
         ? false
         : patch.use_mode_preset !== undefined

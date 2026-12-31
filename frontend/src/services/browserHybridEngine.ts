@@ -30,6 +30,7 @@ interface CircleFit {
   cx: number;
   cy: number;
   r: number;
+  rmseRelErr: number;
   meanRelErr: number;
   maxRelErr: number;
 }
@@ -436,6 +437,7 @@ function fitCircleKasa(pts: Point[]): CircleFit | null {
   const cy = my + vc;
 
   let sumErr = 0;
+  let sumSq = 0;
   let maxErr = 0;
   const bins = new Uint8Array(24);
   let covered = 0;
@@ -443,6 +445,7 @@ function fitCircleKasa(pts: Point[]): CircleFit | null {
     const d = Math.hypot(pts[i].x - cx, pts[i].y - cy);
     const e = Math.abs(d - r);
     sumErr += e;
+    sumSq += e * e;
     if (e > maxErr) maxErr = e;
     const bi = clamp(Math.floor(((Math.atan2(pts[i].y - cy, pts[i].x - cx) + Math.PI) / (Math.PI * 2)) * 24), 0, 23);
     if (!bins[bi]) {
@@ -451,11 +454,12 @@ function fitCircleKasa(pts: Point[]): CircleFit | null {
     }
   }
   if (covered < 22) return null;
-  return { cx, cy, r, meanRelErr: sumErr / n / r, maxRelErr: maxErr / r };
+  const rmse = Math.sqrt(sumSq / n);
+  return { cx, cy, r, rmseRelErr: rmse / r, meanRelErr: sumErr / n / r, maxRelErr: maxErr / r };
 }
 
 function isGoodCircle(f: CircleFit | null): boolean {
-  return f !== null && f.r >= 10 && f.meanRelErr <= 0.008 && f.maxRelErr <= 0.025;
+  return f !== null && f.r >= 10 && f.rmseRelErr < 0.015 && f.maxRelErr <= 0.03;
 }
 
 function circlePathD(cx: number, cy: number, r: number): string {
@@ -646,14 +650,15 @@ function tryFitGeometricLineArc(rawPts: Point[]): string | null {
     }
   }
 
-  // Merge adjacent major edges that are nearly collinear (same angle within 5 deg & close offset)
+  // Merge adjacent major edges that are nearly collinear (angle diff < 3° & close offset)
+  const cos3Deg = Math.cos((3 * Math.PI) / 180);
   const merged: EdgeRun[] = [];
   for (const e of edges) {
     const prev = merged[merged.length - 1];
     if (prev) {
       const dot = Math.abs(prev.line.dx * e.line.dx + prev.line.dy * e.line.dy);
       const off = Math.abs((e.a.x - prev.line.p0.x) * -prev.line.dy + (e.a.y - prev.line.p0.y) * prev.line.dx);
-      if (dot > Math.cos((5 * Math.PI) / 180) && off <= 1.5) {
+      if (dot >= cos3Deg && off <= 1.2) {
         prev.b = e.b;
         prev.endIdx = e.endIdx;
         prev.len += e.len;
@@ -667,7 +672,7 @@ function tryFitGeometricLineArc(rawPts: Point[]): string | null {
     const last = merged[merged.length - 1];
     const dot = Math.abs(last.line.dx * first.line.dx + last.line.dy * first.line.dy);
     const off = Math.abs((first.a.x - last.line.p0.x) * -last.line.dy + (first.a.y - last.line.p0.y) * last.line.dx);
-    if (dot > Math.cos((5 * Math.PI) / 180) && off <= 1.5) {
+    if (dot >= cos3Deg && off <= 1.2) {
       last.b = first.b;
       last.endIdx = first.endIdx;
       merged.shift();
@@ -862,8 +867,36 @@ function fitBestLinearGradient(
   const bins = new Float32Array(numBins * 3);
   const cnt = new Float32Array(numBins);
 
+  // Compute principal luminance sweep axis via 2D OLS linear regression: L(x,y) = a*x + b*y + c
+  const candidateAngles: number[] = [];
+  let sxx = 0, syy = 0, sxy = 0, sxl = 0, syl = 0, mLum = 0;
+  for (let i = 0; i < n; i++) {
+    mLum += 0.299 * rgb[i * 3] + 0.587 * rgb[i * 3 + 1] + 0.114 * rgb[i * 3 + 2];
+  }
+  mLum /= n;
+  for (let i = 0; i < n; i++) {
+    const u = xs[i] - cx;
+    const v = ys[i] - cy;
+    const l = 0.299 * rgb[i * 3] + 0.587 * rgb[i * 3 + 1] + 0.114 * rgb[i * 3 + 2] - mLum;
+    sxx += u * u;
+    syy += v * v;
+    sxy += u * v;
+    sxl += u * l;
+    syl += v * l;
+  }
+  const det = sxx * syy - sxy * sxy;
+  if (Math.abs(det) > 1e-4) {
+    const gx = (syy * sxl - sxy * syl) / det;
+    const gy = (sxx * syl - sxy * sxl) / det;
+    if (Math.hypot(gx, gy) > 1e-4) {
+      candidateAngles.push(Math.atan2(gy, gx));
+    }
+  }
   for (let deg = 0; deg < 180; deg += 5) {
-    const rad = (deg * Math.PI) / 180;
+    candidateAngles.push((deg * Math.PI) / 180);
+  }
+
+  for (const rad of candidateAngles) {
     const ux = Math.cos(rad);
     const uy = Math.sin(rad);
     let pmin = Infinity;
@@ -919,7 +952,8 @@ function fitBestLinearGradient(
   const x2 = cx + (bestPmax - cProj) * ux;
   const y2 = cy + (bestPmax - cProj) * uy;
   const ts = Array.from({ length: numBins }, (_, i) => i / (numBins - 1));
-  const stops = simplifyStops(ts, bestBins, 2.6, 12);
+  // Keep 5-7 clean simplified stops for silky metallic/gradient SVGs (< 15 KB!)
+  const stops = simplifyStops(ts, bestBins, 3.0, 7);
 
   let sq = 0;
   const span = Math.max(1e-4, bestPmax - bestPmin);
@@ -1322,13 +1356,13 @@ function extractInnerVTracerSvg(
     clustering: 'color-cluster',
     mode: 'spline',
     hierarchical: 'stacked',
-    filterSpeckle: 2,
+    filterSpeckle: Math.max(2, Math.round(Math.sqrt(cw * ch * 0.0005))),
     colorPrecision: 7,
     layerDifference: layerDiff,
-    cornerThreshold: 50,
-    lengthThreshold: 2.8,
+    cornerThreshold: 60,
+    lengthThreshold: 3.2,
     maxIterations: 12,
-    spliceThreshold: 44,
+    spliceThreshold: 45,
     pathPrecision: 2,
     optimize: 1,
   });
@@ -1523,27 +1557,150 @@ export function tryBrowserHybridVectorize(
         // Translate inline via wrapper directly so VTracer coordinates stay 100% exact!
         const inner = binPaths.filter((p) => !/fill="#(?:fff|ffffff)"/i.test(p));
         if (inner.length === 0) continue;
-        // Compute quick median foreground RGB (skip anti-aliased edge pixels close to solid bg)
-        const fRs: number[] = [];
-        const fGs: number[] = [];
-        const fBs: number[] = [];
-        const fStride = Math.max(1, Math.floor(Math.sqrt(comp.area / 2000)));
-        for (let y = y0; y < y1; y += fStride) {
-          for (let x = x0; x < x1; x += fStride) {
+
+        // Check if this organic shape is a solid monochrome stroke/shape (e.g., handwritten signature)
+        // vs a large rounded logo/app-icon containing inner colours or smooth gradients!
+        const sSampleRs: number[] = [];
+        const sSampleGs: number[] = [];
+        const sSampleBs: number[] = [];
+        const sStride = Math.max(1, Math.floor(Math.sqrt(comp.area / 2400)));
+        for (let y = y0; y < y1; y += sStride) {
+          for (let x = x0; x < x1; x += sStride) {
             const idx = y * width + x;
             if (!compMask[idx]) continue;
-            fRs.push(rgba[idx * 4]);
-            fGs.push(rgba[idx * 4 + 1]);
-            fBs.push(rgba[idx * 4 + 2]);
+            if (solidBgRgb === null && rgba[idx * 4 + 3] < 210) continue;
+            sSampleRs.push(rgba[idx * 4]);
+            sSampleGs.push(rgba[idx * 4 + 1]);
+            sSampleBs.push(rgba[idx * 4 + 2]);
           }
         }
-        const fMed = (arr: number[]) => {
+        const qMed = (arr: number[], q = 0.5) => {
+          if (arr.length === 0) return 18;
           const s = arr.slice().sort((a, b) => a - b);
-          return s[Math.floor(s.length * 0.35)] ?? 18;
+          return s[Math.floor(s.length * q)] ?? 18;
         };
-        const fillHex = rgbHex(fMed(fRs), fMed(fGs), fMed(fBs));
-        const colored = inner.map((p) => p.replace(/fill="[^"]*"/i, `fill="${fillHex}"`));
-        body.push(`<g transform="translate(${x0},${y0})">${colored.join('')}</g>`);
+        const mR = qMed(sSampleRs, 0.5);
+        const mG = qMed(sSampleGs, 0.5);
+        const mB = qMed(sSampleBs, 0.5);
+        let sSq = 0;
+        for (let i = 0; i < sSampleRs.length; i++) {
+          const dr = sSampleRs[i] - mR;
+          const dg = sSampleGs[i] - mG;
+          const db = sSampleBs[i] - mB;
+          sSq += (dr * dr + dg * dg + db * db) / 3;
+        }
+        const quickSolidRmse = sSampleRs.length > 0 ? Math.sqrt(sSq / sSampleRs.length) : 0;
+        const fillRatio = comp.area / Math.max(1, bw * bh);
+
+        if (fillRatio < 0.35 || quickSolidRmse <= solidTol + 2 || !opts.reconstructGradients) {
+          // Thin signature stroke or genuinely solid single-color shape
+          const fillHex = rgbHex(qMed(sSampleRs, 0.4), qMed(sSampleGs, 0.4), qMed(sSampleBs, 0.4));
+          const colored = inner.map((p) => p.replace(/fill="[^"]*"/i, `fill="${fillHex}"`));
+          body.push(`<g transform="translate(${x0},${y0})">${colored.join('')}</g>`);
+          strategySet.add('Cubic Bézier Fitting');
+          continue;
+        }
+
+        // Large rounded-corner logo / gradient app-icon card: preserve inner multi-color artwork
+        // and smooth background gradient clipped strictly inside the clean VTracer outer silhouette!
+        const clipIdBin = `alira-cb${shapeNum}`;
+        const gradIdBin = `alira-gb${shapeNum}`;
+        const binClipPath = inner.map((p) => p.replace(/fill="[^"]*"/i, '').replace(/<path\b/, `<path transform="translate(${x0},${y0})"`)).join('');
+        defs.push(`<clipPath id="${clipIdBin}">${binClipPath}</clipPath>`);
+
+        // Check outer border band for smooth background gradient (e.g. violet->pink app icon)
+        const bxL2: number[] = [];
+        const byL2: number[] = [];
+        const brgbL2: number[] = [];
+        const bandR2 = Math.max(10, Math.round(Math.min(bw, bh) * 0.14));
+        const bStride2 = Math.max(1, Math.floor(Math.min(bw, bh) / 80));
+        const er2 = Math.min(bw, bh) >= 40 ? 2 : 1;
+        for (let y = y0 + er2; y < y1 - er2; y += bStride2) {
+          for (let x = x0 + er2; x < x1 - er2; x += bStride2) {
+            const idx = y * width + x;
+            if (!compMask[idx]) continue;
+            if (solidBgRgb === null && rgba[idx * 4 + 3] < 210) continue;
+            const inBand = y - comp.y0 < bandR2 || comp.y1 - 1 - y < bandR2 || x - comp.x0 < bandR2 || comp.x1 - 1 - x < bandR2;
+            if (!inBand) continue;
+            if (!compMask[idx - er2] || !compMask[idx + er2] || !compMask[idx - er2 * width] || !compMask[idx + er2 * width]) continue;
+            bxL2.push(x);
+            byL2.push(y);
+            brgbL2.push(rgba[idx * 4], rgba[idx * 4 + 1], rgba[idx * 4 + 2]);
+          }
+        }
+        let useBgGrad2 = false;
+        let bgFill2 = `fill="${rgbHex(mR, mG, mB)}"`;
+        let bandRgb2: Float32Array | null = null;
+        if (bxL2.length >= 120) {
+          bandRgb2 = new Float32Array(brgbL2);
+          const bmR = qMed(bxL2.map((_, i) => brgbL2[i * 3]), 0.5);
+          const bmG = qMed(bxL2.map((_, i) => brgbL2[i * 3 + 1]), 0.5);
+          const bmB = qMed(bxL2.map((_, i) => brgbL2[i * 3 + 2]), 0.5);
+          let bsq = 0;
+          for (let i = 0; i < bxL2.length; i++) {
+            const dr = bandRgb2[i * 3] - bmR;
+            const dg = bandRgb2[i * 3 + 1] - bmG;
+            const db = bandRgb2[i * 3 + 2] - bmB;
+            bsq += (dr * dr + dg * dg + db * db) / 3;
+          }
+          if (Math.sqrt(bsq / bxL2.length) > 10.0) {
+            const bLin = fitBestLinearGradient(new Float32Array(bxL2), new Float32Array(byL2), bandRgb2);
+            if (bLin.rmse <= 6.5) {
+              const corners = [[x0, y0], [x1, y0], [x0, y1], [x1, y1]];
+              let gMin = Infinity;
+              let gMax = -Infinity;
+              for (const [cxp, cyp] of corners) {
+                const pv = cxp * bLin.ux + cyp * bLin.uy;
+                if (pv < gMin) gMin = pv;
+                if (pv > gMax) gMax = pv;
+              }
+              const cxb = 0.5 * (x0 + x1);
+              const cyb = 0.5 * (y0 + y1);
+              const ccp = cxb * bLin.ux + cyb * bLin.uy;
+              defs.push(
+                `<linearGradient id="${gradIdBin}" gradientUnits="userSpaceOnUse" x1="${fmt(cxb + (gMin - ccp) * bLin.ux)}" y1="${fmt(cyb + (gMin - ccp) * bLin.uy)}" x2="${fmt(cxb + (gMax - ccp) * bLin.ux)}" y2="${fmt(cyb + (gMax - ccp) * bLin.uy)}">${renderStops(bLin.stops)}</linearGradient>`,
+              );
+              bgFill2 = `fill="url(#${gradIdBin})"`;
+              useBgGrad2 = true;
+              gradientCount++;
+              strategySet.add('PCA Gradient Reconstruction');
+            }
+          }
+        }
+
+        let innerArt = extractInnerVTracerSvg(
+          rgba,
+          width,
+          compMask,
+          x0,
+          y0,
+          x1,
+          y1,
+          [mR, mG, mB],
+          fineLayerDiff,
+          useBgGrad2,
+        );
+        if (useBgGrad2 && bandRgb2) {
+          const mPaths = innerArt.match(/<path\b[^>]*\/?>/gi) ?? [];
+          const kept = mPaths.filter((el) => {
+            const fm = el.match(/fill="#([0-9A-Fa-f]{6})"/);
+            if (!fm) return true;
+            const hx = fm[1];
+            const pr = parseInt(hx.slice(0, 2), 16);
+            const pg = parseInt(hx.slice(2, 4), 16);
+            const pb = parseInt(hx.slice(4, 6), 16);
+            let dMin = Infinity;
+            for (let i = 0; i < bandRgb2!.length; i += 3) {
+              const d = Math.hypot(bandRgb2![i] - pr, bandRgb2![i + 1] - pg, bandRgb2![i + 2] - pb);
+              if (d < dMin) dMin = d;
+            }
+            return dMin >= 22;
+          });
+          innerArt = `<g transform="translate(${x0},${y0})">${kept.join('')}</g>`;
+        }
+        const bgBase = inner.map((p) => p.replace(/fill="[^"]*"/i, bgFill2)).join('');
+        body.push(`<g clip-path="url(#${clipIdBin})"><g transform="translate(${x0},${y0})">${bgBase}</g>${innerArt}</g>`);
+        strategySet.add('Razor-Sharp Edge Clipping');
         strategySet.add('Cubic Bézier Fitting');
         continue;
       }
@@ -1633,7 +1790,14 @@ export function tryBrowserHybridVectorize(
     const solidRmse = Math.sqrt(sqSolid / sn);
 
     if (!opts.reconstructGradients || solidRmse <= solidTol) {
-      body.push(`<path d="${shapeD}" fill="${rgbHex(medRgb[0], medRgb[1], medRgb[2])}"${fillRule}/>`);
+      // Emit native semantic `<circle>` primitive for solid circular shapes (cleanest SVG!)
+      if (outIsCircle && holes.length === 0) {
+        body.push(
+          `<circle cx="${fmt(outCircle!.cx)}" cy="${fmt(outCircle!.cy)}" r="${fmt(outCircle!.r)}" fill="${rgbHex(medRgb[0], medRgb[1], medRgb[2])}"/>`,
+        );
+      } else {
+        body.push(`<path d="${shapeD}" fill="${rgbHex(medRgb[0], medRgb[1], medRgb[2])}"${fillRule}/>`);
+      }
       continue;
     }
 
@@ -1645,7 +1809,7 @@ export function tryBrowserHybridVectorize(
 
     // Special exact annular chrome ring shading!
     if (isAnnularRing) {
-      const nWedges = detail >= 7 ? 72 : 48;
+      const nWedges = detail >= 7 ? 60 : 40;
       const conic = buildConicRingSvg(
         ringGeom.cx,
         ringGeom.cy,
@@ -1668,7 +1832,7 @@ export function tryBrowserHybridVectorize(
       }
     }
 
-    // Also check if shape has sharp internal edges (multi-color logo like violet A or app icon)
+    // Check if shape has sharp internal edges (multi-color logo like violet A or app icon)
     const sharpInner = hasSharpInternalEdges(rgba, width, compMask, x0, y0, x1, y1);
 
     // Check smooth multi-stop linear or radial gradient ONLY when interior is genuinely smooth!
@@ -1683,9 +1847,13 @@ export function tryBrowserHybridVectorize(
           `<radialGradient id="${gradId}" gradientUnits="userSpaceOnUse" cx="${fmt(rad.cx)}" cy="${fmt(rad.cy)}" r="${fmt(rad.r)}">${renderStops(rad.stops)}</radialGradient>`,
         );
       }
-      body.push(`<path d="${shapeD}" fill="url(#${gradId})"${fillRule}/>`);
+      if (outIsCircle && holes.length === 0) {
+        body.push(`<circle cx="${fmt(outCircle!.cx)}" cy="${fmt(outCircle!.cy)}" r="${fmt(outCircle!.r)}" fill="url(#${gradId})"/>`);
+      } else {
+        body.push(`<path d="${shapeD}" fill="url(#${gradId})"${fillRule}/>`);
+      }
       gradientCount++;
-      strategySet.add('Gradient Reconstruction');
+      strategySet.add('PCA Gradient Reconstruction');
       continue;
     }
 
