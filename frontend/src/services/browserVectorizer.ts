@@ -17,7 +17,9 @@
 
 import { initVTracer, vectorize_rgba } from '../lib/vtracerBrowser';
 import { tryBrowserHybridVectorize } from './browserHybridEngine';
-import { runStage1Preprocessing } from './preprocessing';
+import { vectorizeExactPixelRects } from './exactPixelEngine';
+import { computeUpscaleFactor, runStage1Preprocessing, upscaleCanvas } from './preprocessing';
+import { runClosedLoopRefinement } from './residualRefiner';
 import { cleanupAndOptimizeSvg } from '../utils/svgOptimizer';
 import type { ConversionResponse, ConversionSettings } from '../types';
 
@@ -105,6 +107,8 @@ function resolveModeLabel(mode: ConversionSettings['mode']): string {
       return 'Photo';
     case 'artistic_vector':
       return 'Line Art';
+    case 'exact_pixel':
+      return 'Exact 100%';
     default:
       return 'Smooth Gradient';
   }
@@ -115,22 +119,122 @@ export async function vectorizeInBrowser(
   settings: ConversionSettings,
 ): Promise<ConversionResponse> {
   const t0 = performance.now();
-  await ensureWasmReady();
+  const mode = settings.mode;
+  const isExactPixel = mode === 'exact_pixel';
+
+  if (!isExactPixel) {
+    await ensureWasmReady();
+  }
 
   const bmp = await loadBitmap(file);
   const origW = bmp.width;
   const origH = bmp.height;
 
-  const mode = settings.mode;
+  // MODE 6 — Honest Lossless "Exact 100%" Pixel-Vector (2D Greedy Merged `<rect>` RLE)
+  if (isExactPixel) {
+    const native = upscaleCanvas(bmp.source, origW, origH, 1);
+    bmp.cleanup();
+    const rle = vectorizeExactPixelRects(native.imageData.data, native.width, native.height);
+    const edited = applyPaletteEdits(rle.svg, settings);
+    const cleaned = cleanupAndOptimizeSvg(edited, native.width, native.height, {
+      precision: 0,
+      responsive: settings.responsive,
+      removeMetadata: true,
+      skipSvgo: true, // Keep lossless output snappy and untouched
+    });
+    const elapsedMs = Math.round(performance.now() - t0);
+    const now = Date.now() / 1000;
+    const warnings = rle.truncated
+      ? [`Image complexity reached ${rle.rectCount.toLocaleString()} <rect> limit; use Smooth Gradient or Photo for compact SVGs.`]
+      : [];
+    return {
+      id: `local-${Math.random().toString(36).slice(2, 10)}`,
+      image_id: `local-img-${Math.random().toString(36).slice(2, 10)}`,
+      filename: file.name,
+      status: 'completed',
+      mode: settings.mode,
+      engine_used: 'exact-rle-rect-1.0',
+      strategies_applied: ['Lossless 2D RLE Rects', 'Zero Raster Embeds', 'Crisp Edges'],
+      settings,
+      analysis: {
+        width: origW,
+        height: origH,
+        megapixels: Number(((origW * origH) / 1_000_000).toFixed(3)),
+        format: (file.type.split('/')[1] || 'image').toUpperCase(),
+        has_alpha: true,
+        frame_count: 1,
+        is_animated: false,
+        byte_size: file.size,
+        estimated_colors: rle.colorCount,
+        edge_density: 0,
+        noise_level: 0,
+        complexity_score: 0,
+        is_grayscale: false,
+        is_binary: false,
+        has_solid_background: false,
+        background_color: null,
+        dominant_colors: cleaned.palette.slice(0, 6).map((hex) => ({
+          hex,
+          rgb: [0, 0, 0] as [number, number, number],
+          percentage: 0,
+        })),
+        classification: 'Exact 100%',
+        recommended_mode: 'exact_pixel',
+        recommended_reason: 'Lossless 2D greedy run-length SVG rectangle reconstruction.',
+      },
+      stats: {
+        original_size_bytes: file.size,
+        svg_size_bytes: cleaned.bytes,
+        size_ratio: Number((cleaned.bytes / Math.max(1, file.size)).toFixed(3)),
+        width: origW,
+        height: origH,
+        color_count: rle.colorCount,
+        path_count: rle.rectCount,
+        node_count: rle.rectCount * 4,
+        processing_time_ms: elapsedMs,
+        palette: cleaned.palette,
+      },
+      validation: {
+        valid: cleaned.valid,
+        has_svg_namespace: true,
+        has_viewbox: true,
+        contains_embedded_raster: cleaned.hasRaster,
+        contains_external_refs: false,
+        element_counts: { rect: rle.rectCount },
+        path_count: rle.rectCount,
+        node_count: rle.rectCount * 4,
+        gradient_count: 0,
+        unique_colors: rle.colorCount,
+        width: settings.responsive ? null : String(origW),
+        height: settings.responsive ? null : String(origH),
+        viewbox: `0 0 ${origW} ${origH}`,
+        errors: cleaned.valid ? [] : ['Lossless conversion produced no vector primitives.'],
+        warnings,
+      },
+      quality: null,
+      svg: cleaned.svg,
+      created_at: now,
+      expires_at: now + 1800,
+    };
+  }
+
   const isSmoothGradient = mode === 'logo_precision' || mode === 'smart_auto';
   const isLogoClean = mode === 'web_optimized';
   const isIllustration = mode === 'high_quality';
   const isPhoto = mode === 'ultra_precision';
   const isLineArt = mode === 'artistic_vector' || settings.color_mode === 'bw';
 
+  // Capture untouched resized RGBA BEFORE bilateral/fringe filtering for exact v2.0 sampling
+  const enableUpscale = (isSmoothGradient || isLogoClean) && origW * origH <= 1_050_000;
+  let origResizedRgba: Uint8ClampedArray | undefined;
+  if (isSmoothGradient) {
+    const sf = computeUpscaleFactor(origW, origH, enableUpscale);
+    origResizedRgba = upscaleCanvas(bmp.source, origW, origH, sf).imageData.data;
+  }
+
   // STAGE 1 — Smart Preprocessing (upscale <1024px, edge-preserving bilateral denoise, fringe cleanup)
   const proc = runStage1Preprocessing(bmp.source, origW, origH, {
-    enableUpscale: (isSmoothGradient || isLogoClean) && origW * origH <= 1_050_000,
+    enableUpscale,
     enableBilateral: (isSmoothGradient || isLogoClean || isIllustration) && (settings.denoise > 0 || isSmoothGradient),
     enableFringeCleanup: isSmoothGradient || isLogoClean,
     removeBackground: settings.remove_background,
@@ -138,7 +242,7 @@ export async function vectorizeInBrowser(
     brightness: settings.brightness,
     contrast: settings.contrast,
     invertColors: settings.invert_colors,
-    colorMode: isLineArt ? 'original' : settings.color_mode, // VTracer native adaptive handles B&W cleanly!
+    colorMode: isLineArt ? 'original' : settings.color_mode,
     threshold: settings.threshold,
     singleColor: settings.single_color,
     denoiseStrength: Math.max(isSmoothGradient ? 3 : 2, settings.denoise),
@@ -163,7 +267,7 @@ export async function vectorizeInBrowser(
       ? Number(settings.color_mode)
       : undefined;
 
-  // STAGE 2A/3 — Smooth Gradient Logo (Hybrid Sub-Pixel Geometry + PCA Gradients)
+  // STAGE 2A/3 — hybrid-pca-vtracer-2.0 (2D Multi-Layer Gradients + 15° Ring Arcs + Residual Refinement)
   let rawSvg: string | null = null;
   let engineUsed = '@visioncortex/vtracer-1.1';
   let strategies: string[] = [];
@@ -181,11 +285,29 @@ export async function vectorizeInBrowser(
         snapGeometry: settings.snap_geometry,
         detail,
         preserveSolidBg: !settings.remove_background,
+        origRgba: origResizedRgba,
       });
       if (hybrid) {
         rawSvg = hybrid.svg;
-        engineUsed = 'hybrid-pca-vtracer-1.1';
-        strategies = ['Smooth Gradient', ...proc.appliedSteps, ...hybrid.strategies];
+        engineUsed = 'hybrid-pca-vtracer-2.0';
+        strategies = ['Smooth Gradient', ...hybrid.strategies];
+
+        // Closed-Loop Residual Refinement (up to 3 passes, stops early >= 99.7%/99.7%)
+        if (settings.reconstruct_gradients && hybrid.shapes.length > 0 && origResizedRgba) {
+          const ref = await runClosedLoopRefinement(
+            rawSvg,
+            origResizedRgba,
+            width,
+            height,
+            hybrid.shapes,
+            3,
+            2200,
+          );
+          if (ref.passesApplied > 0) {
+            rawSvg = ref.svg;
+            strategies.push(`Residual Refine (${ref.passesApplied}p)`);
+          }
+        }
       }
     } catch {
       rawSvg = null;

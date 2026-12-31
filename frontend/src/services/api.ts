@@ -33,9 +33,8 @@ export async function convertImage(
   params: { file?: File; imageId?: string; settings: ConversionSettings },
   signal?: AbortSignal,
 ): Promise<ConversionResponse> {
-  // On static deployments (Vercel / GitHub Pages) with no external API configured,
-  // run genuine VTracer 1.1.0 WebAssembly directly on-device with zero network errors!
-  if (isStaticHost() && params.file) {
+  // Run browser-only lossless Exact 100% mode or static deployments directly on-device
+  if ((isStaticHost() || params.settings.mode === 'exact_pixel') && params.file) {
     return vectorizeInBrowser(params.file, params.settings);
   }
 

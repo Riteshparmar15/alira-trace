@@ -25,7 +25,7 @@ function loadImage(src: string): Promise<HTMLImageElement> {
 export async function measureSvgAccuracy(
   originalSrc: string,
   svgString: string,
-  maxSide = 320,
+  maxSide = 1024,
 ): Promise<MeasuredAccuracy | null> {
   if (!originalSrc || !svgString) return null;
 

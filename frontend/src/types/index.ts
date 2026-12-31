@@ -6,7 +6,8 @@ export type ConversionMode =
   | 'ultra_precision'
   | 'logo_precision'
   | 'web_optimized'
-  | 'artistic_vector';
+  | 'artistic_vector'
+  | 'exact_pixel';
 
 export type ColorMode =
   | 'original'

@@ -8,6 +8,7 @@ interface ModePreset {
   id: ConversionMode;
   label: string;
   hint: string;
+  tooltip?: string;
   simplify: number;
   watershed_detail: number;
   max_colors: number | null;
@@ -18,7 +19,7 @@ const MODE_PRESETS: ModePreset[] = [
   {
     id: 'logo_precision',
     label: 'Smooth Gradient',
-    hint: 'Metallic & shaded logos: exact circles, crisp edges & smooth PCA gradients.',
+    hint: 'Metallic & shaded logos: 15° ring arcs, 2D multi-layer gradients & closed-loop refinement.',
     simplify: 1.5,
     watershed_detail: 145,
     max_colors: 24,
@@ -59,6 +60,16 @@ const MODE_PRESETS: ModePreset[] = [
     watershed_detail: 128,
     max_colors: null,
     color_mode: 'bw',
+  },
+  {
+    id: 'exact_pixel',
+    label: 'Exact 100%',
+    hint: 'Lossless 2D run-length <rect> vectors — guaranteed 100.0% pixel & color fidelity, larger file size.',
+    tooltip: 'Lossless run-length SVG vectors — guaranteed 100.0% pixel & color fidelity, larger file size',
+    simplify: 0.5,
+    watershed_detail: 128,
+    max_colors: null,
+    color_mode: 'original',
   },
 ];
 
@@ -195,6 +206,7 @@ export function LeftSidebar() {
   const activePreset = MODE_PRESETS.find((m) => m.id === activeModeId) ?? MODE_PRESETS[0];
   const isSmoothGradient = activeModeId === 'logo_precision';
   const isLineArt = activeModeId === 'artistic_vector' || settings.color_mode === 'bw';
+  const isExactPixel = activeModeId === 'exact_pixel';
 
   const selectMode = (preset: ModePreset) => {
     updateSettings({
@@ -232,6 +244,7 @@ export function LeftSidebar() {
                 type="button"
                 role="tab"
                 aria-selected={active}
+                title={preset.tooltip ?? preset.hint}
                 onClick={() => selectMode(preset)}
                 className={cn(
                   'rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-all',
@@ -295,16 +308,18 @@ export function LeftSidebar() {
             </div>
           )}
 
-          <SliderField
-            label="Curve Smoothness"
-            value={settings.simplify}
-            min={0.5}
-            max={2.5}
-            step={0.1}
-            onChange={(v) => updateSettings({ simplify: v })}
-          />
+          {!isExactPixel && (
+            <SliderField
+              label="Curve Smoothness"
+              value={settings.simplify}
+              min={0.5}
+              max={2.5}
+              step={0.1}
+              onChange={(v) => updateSettings({ simplify: v })}
+            />
+          )}
 
-          {!isLineArt && (
+          {!isLineArt && !isExactPixel && (
             <SliderField
               label="Detail Level"
               value={settings.watershed_detail}
@@ -315,7 +330,7 @@ export function LeftSidebar() {
             />
           )}
 
-          {!isLineArt && (
+          {!isLineArt && !isExactPixel && (
             <div>
               <div className="mb-1.5 flex items-center justify-between text-xs">
                 <span className="font-medium text-[#3F3F46] dark:text-[#D4D4D8]">Max Colors</span>

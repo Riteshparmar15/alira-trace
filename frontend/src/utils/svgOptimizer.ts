@@ -42,6 +42,7 @@ export function cleanupAndOptimizeSvg(
     minify?: boolean;
     prettyPrint?: boolean;
     semanticLayers?: boolean;
+    skipSvgo?: boolean;
   } = {},
 ): SvgCleanupStats {
   const precision = Math.max(0, Math.min(4, options.precision ?? 2));
@@ -62,45 +63,49 @@ export function cleanupAndOptimizeSvg(
     return next;
   });
 
-  // Run official SVGO multipass optimization in the browser
-  try {
-    const svgoRes = svgoOptimize(out, {
-      multipass: true,
-      js2svg: {
-        pretty: Boolean(options.prettyPrint && !options.minify),
-        indent: 2,
-      },
-      plugins: [
-        {
-          name: 'preset-default',
-          params: {
-            overrides: {
-              removeViewBox: false,
-              cleanupIds: false, // Preserve gradient & clipPath IDs reliably
-              cleanupNumericValues: { floatPrecision: precision },
-              convertPathData: { floatPrecision: precision },
+  // Run official SVGO multipass optimization in the browser (skip for huge lossless RLE SVGs)
+  const shouldRunSvgo = !options.skipSvgo && out.length <= 450_000;
+  if (shouldRunSvgo) {
+    try {
+      const svgoRes = svgoOptimize(out, {
+        multipass: true,
+        js2svg: {
+          pretty: Boolean(options.prettyPrint && !options.minify),
+          indent: 2,
+        },
+        plugins: [
+          {
+            name: 'preset-default',
+            params: {
+              overrides: {
+                removeViewBox: false,
+                cleanupIds: false, // Preserve gradient, clipPath, and filter IDs reliably
+                removeUselessDefs: false,
+                cleanupNumericValues: { floatPrecision: precision },
+                convertPathData: { floatPrecision: precision },
+              },
             },
           },
-        },
-        ...(responsive ? (['removeDimensions'] as const) : []),
-      ],
-    });
-    if (svgoRes?.data && svgoRes.data.includes('<svg')) {
-      out = svgoRes.data;
-    }
-  } catch {
-    // Graceful fallback regex cleanup if SVGO encounters unusual markup
-    if (removeMetadata) {
-      out = out
-        .replace(/<\?xml[^>]*\?>\s*/gi, '')
-        .replace(/<!--[\s\S]*?-->\s*/g, '')
-        .replace(/<metadata\b[\s\S]*?<\/metadata>/gi, '');
-    }
-    out = out.replace(/\s+transform="translate\(\s*0(?:\.0+)?\s*,\s*0(?:\.0+)?\s*\)"/gi, '');
-    out = out.replace(/(\bd=")([^"]+)(")/g, (_m, pre, val, post) => `${pre}${roundDecimals(val, precision)}${post}`);
-    out = out.replace(/(\bpoints=")([^"]+)(")/g, (_m, pre, val, post) => `${pre}${roundDecimals(val, precision)}${post}`);
-    if (options.minify) {
-      out = out.replace(/>\s+</g, '><').replace(/\s{2,}/g, ' ').trim();
+          ...(responsive ? (['removeDimensions'] as const) : []),
+        ],
+      });
+      if (svgoRes?.data && svgoRes.data.includes('<svg')) {
+        out = svgoRes.data;
+      }
+    } catch {
+      // Graceful fallback regex cleanup if SVGO encounters unusual markup
+      if (removeMetadata) {
+        out = out
+          .replace(/<\?xml[^>]*\?>\s*/gi, '')
+          .replace(/<!--[\s\S]*?-->\s*/g, '')
+          .replace(/<metadata\b[\s\S]*?<\/metadata>/gi, '');
+      }
+      out = out.replace(/\s+transform="translate\(\s*0(?:\.0+)?\s*,\s*0(?:\.0+)?\s*\)"/gi, '');
+      out = out.replace(/(\bd=")([^"]+)(")/g, (_m, pre, val, post) => `${pre}${roundDecimals(val, precision)}${post}`);
+      out = out.replace(/(\bpoints=")([^"]+)(")/g, (_m, pre, val, post) => `${pre}${roundDecimals(val, precision)}${post}`);
+      if (options.minify) {
+        out = out.replace(/>\s+</g, '><').replace(/\s{2,}/g, ' ').trim();
+      }
     }
   }
 
@@ -120,9 +125,10 @@ export function cleanupAndOptimizeSvg(
   const pathMatches = out.match(/<path\b[^>]*>/gi) ?? [];
   const circleMatches = out.match(/<circle\b[^>]*>/gi) ?? [];
   const polyMatches = out.match(/<polygon\b[^>]*>/gi) ?? [];
+  const rectMatches = out.match(/<rect\b[^>]*>/gi) ?? [];
   const gradMatches = out.match(/<(?:linearGradient|radialGradient)\b/gi) ?? [];
 
-  let nodeCount = circleMatches.length * 4;
+  let nodeCount = circleMatches.length * 4 + rectMatches.length * 4;
   const cmdRe = /[MmLlHhVvCcSsQqTtAa]/g;
   for (const pm of pathMatches) {
     const dm = pm.match(/\bd="([^"]*)"/);
@@ -152,7 +158,7 @@ export function cleanupAndOptimizeSvg(
   }
 
   const hasRaster = /<image\b|data:image\/[a-zA-Z0-9.+-]+;base64,/i.test(out);
-  const primitiveCount = pathMatches.length + circleMatches.length + polyMatches.length;
+  const primitiveCount = pathMatches.length + circleMatches.length + polyMatches.length + rectMatches.length;
   const valid = /<svg\b/i.test(out) && primitiveCount > 0 && !hasRaster;
 
   return {

@@ -13,12 +13,21 @@
  */
 
 import { vectorize_rgba } from '../lib/vtracerBrowser';
+import type { RefinableShape } from './residualRefiner';
 
 export interface HybridEngineOptions {
   reconstructGradients: boolean;
   snapGeometry: boolean;
   detail: number; // 1..10
   preserveSolidBg: boolean;
+  origRgba?: Uint8ClampedArray;
+}
+
+export interface HybridEngineResult {
+  svg: string;
+  strategies: string[];
+  gradientCount: number;
+  shapes: RefinableShape[];
 }
 
 interface Point {
@@ -71,14 +80,15 @@ function computeForeground(
     else if (a > 180) highAlpha++;
   }
 
-  // Case A: Real alpha transparency
+  // Case A: Real alpha transparency — keep exact continuous alpha field (iso=0.5)
+  // so vector boundaries align sub-pixel identically with the untouched source alpha!
   if (lowAlpha / n > 0.05 && highAlpha / n > 0.01) {
     const mask = new Uint8Array(n);
     const field = new Float32Array(n);
     for (let i = 0; i < n; i++) {
       const f = rgba[i * 4 + 3] / 255;
       field[i] = f;
-      if (f >= 0.42) mask[i] = 1;
+      if (f >= 0.5) mask[i] = 1;
     }
     return { mask, field, solidBgRgb: null };
   }
@@ -120,14 +130,16 @@ function computeForeground(
     return null; // Full-bleed photograph or complex scene
   }
 
-  // Flood-fill outer connected background with tight tolerance (preserves dark chrome interior!)
+  // Flood-fill outer connected background with adaptive 50% midpoint field
+  // (keeps dark chrome interiors while placing the iso=0.5 contour right on the true AA edge!)
   const distField = new Float32Array(n);
   const bgCand = new Uint8Array(n);
   for (let i = 0; i < n; i++) {
     const p = i * 4;
-    const d = Math.hypot(rgba[p] - br, rgba[p + 1] - bg, rgba[p + 2] - bb);
+    // Per-channel RMS color distance in [0..255]
+    const d = Math.hypot(rgba[p] - br, rgba[p + 1] - bg, rgba[p + 2] - bb) * 0.57735;
     distField[i] = d;
-    if (d <= 22) bgCand[i] = 1;
+    if (d <= 14) bgCand[i] = 1;
   }
 
   const isOuterBg = new Uint8Array(n);
@@ -156,21 +168,38 @@ function computeForeground(
     if (y < h - 1) seed(idx + w);
   }
 
+  // Estimate foreground contrast to place AA threshold fairly for both light signatures and dark chrome
+  const fgSamples: number[] = [];
+  const stride = Math.max(1, Math.floor(n / 8000));
+  for (let i = 0; i < n; i += stride) {
+    if (!isOuterBg[i] && distField[i] > 14) fgSamples.push(distField[i]);
+  }
+  fgSamples.sort((a, b) => a - b);
+  const p25 = fgSamples.length > 0 ? fgSamples[Math.floor(fgSamples.length * 0.25)] : 120;
+  const p75 = fgSamples.length > 0 ? fgSamples[Math.floor(fgSamples.length * 0.75)] : 120;
+  // Use true 50% AA midpoint for crisp uniform/ink graphics; keep low threshold for fading dark chrome!
+  const mid = p25 >= p75 * 0.6 ? clamp(p75 * 0.45, 16, 128) : 20;
+
   const mask = new Uint8Array(n);
   const field = new Float32Array(n);
   let fgCount = 0;
   for (let i = 0; i < n; i++) {
     if (!isOuterBg[i]) {
-      mask[i] = 1;
-      fgCount++;
-      field[i] = clamp(distField[i] / 52, 0.5, 1);
+      const f = clamp(distField[i] / (2 * mid), 0, 1);
+      field[i] = f;
+      if (f >= 0.5) {
+        mask[i] = 1;
+        fgCount++;
+      } else {
+        // Keep faint anti-aliased edge pixels in background field for smooth sub-pixel interpolation
+        field[i] = Math.min(f, 0.49);
+      }
     } else {
-      // Smooth anti-aliased edge ramp just outside the foreground boundary
-      field[i] = clamp(distField[i] / 44, 0, 0.49);
+      field[i] = clamp(distField[i] / (2 * mid), 0, 0.49);
     }
   }
   const fgRatio = fgCount / n;
-  if (fgRatio < 0.01 || fgRatio > 0.9) return null;
+  if (fgRatio < 0.005 || fgRatio > 0.92) return null;
 
   return { mask, field, solidBgRgb: [Math.round(br), Math.round(bg), Math.round(bb)] };
 }
@@ -867,29 +896,45 @@ function fitBestLinearGradient(
   const bins = new Float32Array(numBins * 3);
   const cnt = new Float32Array(numBins);
 
-  // Compute principal luminance sweep axis via 2D OLS linear regression: L(x,y) = a*x + b*y + c
+  // Compute principal brightness/color axis via 2D OLS linear regression across R, G, B
   const candidateAngles: number[] = [];
-  let sxx = 0, syy = 0, sxy = 0, sxl = 0, syl = 0, mLum = 0;
+  let sxx = 0, syy = 0, sxy = 0, mR = 0, mG = 0, mB = 0;
+  let sxR = 0, syR = 0, sxG = 0, syG = 0, sxB = 0, syB = 0;
   for (let i = 0; i < n; i++) {
-    mLum += 0.299 * rgb[i * 3] + 0.587 * rgb[i * 3 + 1] + 0.114 * rgb[i * 3 + 2];
+    mR += rgb[i * 3];
+    mG += rgb[i * 3 + 1];
+    mB += rgb[i * 3 + 2];
   }
-  mLum /= n;
+  mR /= n;
+  mG /= n;
+  mB /= n;
   for (let i = 0; i < n; i++) {
     const u = xs[i] - cx;
     const v = ys[i] - cy;
-    const l = 0.299 * rgb[i * 3] + 0.587 * rgb[i * 3 + 1] + 0.114 * rgb[i * 3 + 2] - mLum;
+    const r = rgb[i * 3] - mR;
+    const g = rgb[i * 3 + 1] - mG;
+    const b = rgb[i * 3 + 2] - mB;
     sxx += u * u;
     syy += v * v;
     sxy += u * v;
-    sxl += u * l;
-    syl += v * l;
+    sxR += u * r; syR += v * r;
+    sxG += u * g; syG += v * g;
+    sxB += u * b; syB += v * b;
   }
   const det = sxx * syy - sxy * sxy;
   if (Math.abs(det) > 1e-4) {
-    const gx = (syy * sxl - sxy * syl) / det;
-    const gy = (sxx * syl - sxy * sxl) / det;
-    if (Math.hypot(gx, gy) > 1e-4) {
-      candidateAngles.push(Math.atan2(gy, gx));
+    // Fit exact 2D gradient plane for each RGB channel, pick dominant eigenvector of G^T * G
+    const gRx = (syy * sxR - sxy * syR) / det;
+    const gRy = (sxx * syR - sxy * sxR) / det;
+    const gGx = (syy * sxG - sxy * syG) / det;
+    const gGy = (sxx * syG - sxy * sxG) / det;
+    const gBx = (syy * sxB - sxy * syB) / det;
+    const gBy = (sxx * syB - sxy * sxB) / det;
+    const jxx = gRx * gRx + gGx * gGx + gBx * gBx;
+    const jyy = gRy * gRy + gGy * gGy + gBy * gBy;
+    const jxy = gRx * gRy + gGx * gGy + gBx * gBy;
+    if (jxx + jyy > 1e-8) {
+      candidateAngles.push(0.5 * Math.atan2(2 * jxy, jxx - jyy));
     }
   }
   for (let deg = 0; deg < 180; deg += 5) {
@@ -952,8 +997,8 @@ function fitBestLinearGradient(
   const x2 = cx + (bestPmax - cProj) * ux;
   const y2 = cy + (bestPmax - cProj) * uy;
   const ts = Array.from({ length: numBins }, (_, i) => i / (numBins - 1));
-  // Keep 5-7 clean simplified stops for silky metallic/gradient SVGs (< 15 KB!)
-  const stops = simplifyStops(ts, bestBins, 3.0, 7);
+  // Pass 1: high-precision up to 9-stop linear gradient along principal RGB PCA axis
+  const stops = simplifyStops(ts, bestBins, 1.2, 9);
 
   let sq = 0;
   const span = Math.max(1e-4, bestPmax - bestPmin);
@@ -1059,8 +1104,8 @@ function buildConicRingSvg(
   rgb: Float32Array,
   clipId: string,
   gradPrefix: string,
-  numWedges = 72,
-): { rmse: number; defs: string[]; body: string } {
+  numWedges = 24,
+): { rmse: number; defs: string[]; body: string; gradCount: number } {
   const n = xs.length;
   const ring = new Float32Array(numWedges * 3);
   const cnt = new Float32Array(numWedges);
@@ -1097,52 +1142,119 @@ function buildConicRingSvg(
   }
 
   let sq = 0;
+  const rBins = 12;
+  const rRes = new Float32Array(rBins * 3);
+  const rCnt = new Float32Array(rBins);
+  const rSpan = Math.max(1e-4, rOut - rIn);
+
   for (let i = 0; i < n; i++) {
     let ang = Math.atan2(ys[i] - cy, xs[i] - cx);
     if (ang < 0) ang += Math.PI * 2;
-    const pos = (ang / (Math.PI * 2)) * numWedges;
-    const b0 = clamp(Math.floor(pos), 0, numWedges - 1);
+    const pos = (ang / (Math.PI * 2)) * numWedges - 0.5;
+    const b0 = ((Math.floor(pos) % numWedges) + numWedges) % numWedges;
     const b1 = (b0 + 1) % numWedges;
-    const f = pos - b0;
+    const f = pos - Math.floor(pos);
+    const rt = clamp((Math.hypot(xs[i] - cx, ys[i] - cy) - rIn) / rSpan, 0, 1);
+    const ri = clamp(Math.floor(rt * (rBins - 1)), 0, rBins - 1);
     for (let c = 0; c < 3; c++) {
       const pred = ring[b0 * 3 + c] * (1 - f) + ring[b1 * 3 + c] * f;
       const diff = rgb[i * 3 + c] - pred;
-      sq += diff * diff / 3;
+      sq += (diff * diff) / 3;
+      rRes[ri * 3 + c] += diff;
     }
+    rCnt[ri] += 1;
   }
   const rmse = Math.sqrt(sq / n);
 
-  const rPadOut = rOut + 5;
-  const rPadIn = Math.max(0, rIn - 5);
+  const rPadOut = rOut + 3;
+  const rPadIn = Math.max(0, rIn - 3);
   const rMid = 0.5 * (rOut + rIn);
   const step = (Math.PI * 2) / numWedges;
-  const overlap = step * 0.2;
+  const overlap = step * 0.08;
 
   const defs: string[] = [];
-  const polys: string[] = [];
+  const arcs: string[] = [];
+  // Render seamlessly joined 15-degree annular arc sectors (exact circular geometry!)
   for (let i = 0; i < numWedges; i++) {
-    const a0 = i * step;
-    const a1 = (i + 1) * step;
-    const a0d = a0 - overlap;
-    const a1d = a1 + overlap;
-    const c0 = rgbHex(ring[i * 3], ring[i * 3 + 1], ring[i * 3 + 2]);
-    const ni = (i + 1) % numWedges;
-    const c1 = rgbHex(ring[ni * 3], ring[ni * 3 + 1], ring[ni * 3 + 2]);
+    const aStart = i * step;
+    const aEnd = (i + 1) * step;
+    const aMid = aStart + 0.5 * step;
+    const a0d = aStart - overlap;
+    const a1d = aEnd + overlap;
+
+    // Interpolate wedge endpoints from bin centers so adjacent arcs meet with zero color jump
+    const prevIdx = (i - 1 + numWedges) % numWedges;
+    const nextIdx = (i + 1) % numWedges;
+    const c0 = rgbHex(
+      0.5 * (ring[prevIdx * 3] + ring[i * 3]),
+      0.5 * (ring[prevIdx * 3 + 1] + ring[i * 3 + 1]),
+      0.5 * (ring[prevIdx * 3 + 2] + ring[i * 3 + 2]),
+    );
+    const cM = rgbHex(ring[i * 3], ring[i * 3 + 1], ring[i * 3 + 2]);
+    const c1 = rgbHex(
+      0.5 * (ring[i * 3] + ring[nextIdx * 3]),
+      0.5 * (ring[i * 3 + 1] + ring[nextIdx * 3 + 1]),
+      0.5 * (ring[i * 3 + 2] + ring[nextIdx * 3 + 2]),
+    );
     const gid = `${gradPrefix}-w${i}`;
     defs.push(
-      `<linearGradient id="${gid}" gradientUnits="userSpaceOnUse" x1="${fmt(cx + rMid * Math.cos(a0))}" y1="${fmt(cy + rMid * Math.sin(a0))}" x2="${fmt(cx + rMid * Math.cos(a1))}" y2="${fmt(cy + rMid * Math.sin(a1))}"><stop offset="0%" stop-color="${c0}"/><stop offset="100%" stop-color="${c1}"/></linearGradient>`,
+      `<linearGradient id="${gid}" gradientUnits="userSpaceOnUse" x1="${fmt(cx + rMid * Math.cos(aStart))}" y1="${fmt(cy + rMid * Math.sin(aStart))}" x2="${fmt(cx + rMid * Math.cos(aEnd))}" y2="${fmt(cy + rMid * Math.sin(aEnd))}"><stop offset="0%" stop-color="${c0}"/><stop offset="50%" stop-color="${cM}"/><stop offset="100%" stop-color="${c1}"/></linearGradient>`,
     );
-    const p1x = cx + rPadIn * Math.cos(a0d);
-    const p1y = cy + rPadIn * Math.sin(a0d);
-    const p2x = cx + rPadOut * Math.cos(a0d);
-    const p2y = cy + rPadOut * Math.sin(a0d);
-    const p3x = cx + rPadOut * Math.cos(a1d);
-    const p3y = cy + rPadOut * Math.sin(a1d);
-    const p4x = cx + rPadIn * Math.cos(a1d);
-    const p4y = cy + rPadIn * Math.sin(a1d);
-    polys.push(`<polygon points="${fmt(p1x)},${fmt(p1y)} ${fmt(p2x)},${fmt(p2y)} ${fmt(p3x)},${fmt(p3y)} ${fmt(p4x)},${fmt(p4y)}" fill="url(#${gid})"/>`);
+    const ox0 = cx + rPadOut * Math.cos(a0d);
+    const oy0 = cy + rPadOut * Math.sin(a0d);
+    const ox1 = cx + rPadOut * Math.cos(a1d);
+    const oy1 = cy + rPadOut * Math.sin(a1d);
+    const ix0 = cx + rPadIn * Math.cos(a0d);
+    const iy0 = cy + rPadIn * Math.sin(a0d);
+    const ix1 = cx + rPadIn * Math.cos(a1d);
+    const iy1 = cy + rPadIn * Math.sin(a1d);
+    const largeArc = a1d - a0d > Math.PI ? 1 : 0;
+    void aMid;
+    arcs.push(
+      `<path d="M${fmt(ox0)},${fmt(oy0)}A${fmt(rPadOut)},${fmt(rPadOut)} 0 ${largeArc} 1 ${fmt(ox1)},${fmt(oy1)}L${fmt(ix1)},${fmt(iy1)}A${fmt(rPadIn)},${fmt(rPadIn)} 0 ${largeArc} 0 ${fmt(ix0)},${fmt(iy0)}Z" fill="url(#${gid})"/>`,
+    );
   }
-  return { rmse, defs, body: `<g clip-path="url(#${clipId})">${polys.join('')}</g>` };
+
+  // Optional radial bevel overlay (<radialGradient>) when ring has significant inner-to-outer shading
+  let gradCount = numWedges;
+  let rSqSum = 0;
+  for (let b = 0; b < rBins; b++) {
+    if (rCnt[b] > 0) {
+      rRes[b * 3] /= rCnt[b];
+      rRes[b * 3 + 1] /= rCnt[b];
+      rRes[b * 3 + 2] /= rCnt[b];
+      rSqSum += (rRes[b * 3] ** 2 + rRes[b * 3 + 1] ** 2 + rRes[b * 3 + 2] ** 2) / 3 * rCnt[b];
+    }
+  }
+  const radialRmse = Math.sqrt(rSqSum / Math.max(1, n));
+  let bevelOverlay = '';
+  if (radialRmse >= 2.2) {
+    fillEmptyBins(rRes, rCnt, rBins);
+    const radStops: string[] = [];
+    for (let b = 0; b < rBins; b++) {
+      const off = (((rIn + (b / (rBins - 1)) * rSpan) / rOut) * 100).toFixed(2);
+      const dr = rRes[b * 3];
+      const dg = rRes[b * 3 + 1];
+      const db = rRes[b * 3 + 2];
+      const mag = Math.max(Math.abs(dr), Math.abs(dg), Math.abs(db));
+      if (mag < 1.5) {
+        radStops.push(`<stop offset="${off}%" stop-color="#808080" stop-opacity="0"/>`);
+      } else {
+        const isLight = 0.299 * dr + 0.587 * dg + 0.114 * db >= 0;
+        const op = clamp(mag / 140, 0.04, 0.65);
+        const col = isLight ? '#FFFFFF' : '#000000';
+        radStops.push(`<stop offset="${off}%" stop-color="${col}" stop-opacity="${op.toFixed(2)}"/>`);
+      }
+    }
+    const rgid = `${gradPrefix}-bevel`;
+    defs.push(
+      `<radialGradient id="${rgid}" gradientUnits="userSpaceOnUse" cx="${fmt(cx)}" cy="${fmt(cy)}" r="${fmt(rOut)}">${radStops.join('')}</radialGradient>`,
+    );
+    bevelOverlay = `<circle cx="${fmt(cx)}" cy="${fmt(cy)}" r="${fmt(rOut)}" fill="url(#${rgid})"/>`;
+    gradCount++;
+  }
+
+  return { rmse, defs, body: `<g clip-path="url(#${clipId})">${arcs.join('')}${bevelOverlay}</g>`, gradCount };
 }
 
 /**
@@ -1195,8 +1307,146 @@ function hasSharpInternalEdges(
 }
 
 /**
- * Fit smooth translucent radial spotlight / shadow overlays onto the linear gradient residual
- * for complex 2D metallic faces (eliminates ALL blotchy paint blobs while capturing 2D sheen!).
+ * Pass 2 — Orthogonal 2D Residual Linear Gradient.
+ * Projects the signed residual `(RGB - pass1(x,y))` onto the perpendicular axis
+ * `(-uy, ux)` and fits a semi-transparent `<linearGradient>` overlay clipped strictly
+ * inside the shape. Only emitted if it meaningfully reduces RMSE.
+ */
+function fitOrthogonalResidualGradient(
+  xs: Float32Array,
+  ys: Float32Array,
+  rgb: Float32Array,
+  lin: ReturnType<typeof fitBestLinearGradient>,
+  shapeD: string,
+  fillRule: string,
+  gradId: string,
+  numBins = 16,
+): { def: string; overlay: string; rmseBefore: number; rmseAfter: number; residualRgb: Float32Array } | null {
+  const n = xs.length;
+  const span1 = Math.max(1e-4, lin.pmax - lin.pmin);
+  const ox = -lin.uy;
+  const oy = lin.ux;
+
+  let cx = 0;
+  let cy = 0;
+  let qmin = Infinity;
+  let qmax = -Infinity;
+  const res = new Float32Array(n * 3);
+  const base = new Float32Array(n * 3);
+  let sqBefore = 0;
+
+  for (let i = 0; i < n; i++) {
+    cx += xs[i];
+    cy += ys[i];
+    const t = clamp((xs[i] * lin.ux + ys[i] * lin.uy - lin.pmin) / span1, 0, 1);
+    const [pr, pg, pb] = evalStops(lin.stops, t);
+    base[i * 3] = pr;
+    base[i * 3 + 1] = pg;
+    base[i * 3 + 2] = pb;
+    const dr = rgb[i * 3] - pr;
+    const dg = rgb[i * 3 + 1] - pg;
+    const db = rgb[i * 3 + 2] - pb;
+    res[i * 3] = dr;
+    res[i * 3 + 1] = dg;
+    res[i * 3 + 2] = db;
+    sqBefore += (dr * dr + dg * dg + db * db) / 3;
+    const q = xs[i] * ox + ys[i] * oy;
+    if (q < qmin) qmin = q;
+    if (q > qmax) qmax = q;
+  }
+  const rmseBefore = Math.sqrt(sqBefore / n);
+  const span2 = Math.max(1e-4, qmax - qmin);
+  if (span2 < 4 || rmseBefore < 1.8) return null;
+
+  const rBins = new Float32Array(numBins * 3);
+  const bBins = new Float32Array(numBins * 3);
+  const cnt = new Float32Array(numBins);
+  for (let i = 0; i < n; i++) {
+    const t = clamp((xs[i] * ox + ys[i] * oy - qmin) / span2, 0, 1);
+    const bi = clamp(Math.floor(t * (numBins - 1)), 0, numBins - 1);
+    for (let c = 0; c < 3; c++) {
+      rBins[bi * 3 + c] += res[i * 3 + c];
+      bBins[bi * 3 + c] += base[i * 3 + c];
+    }
+    cnt[bi] += 1;
+  }
+  for (let b = 0; b < numBins; b++) {
+    if (cnt[b] > 0) {
+      for (let c = 0; c < 3; c++) {
+        rBins[b * 3 + c] /= cnt[b];
+        bBins[b * 3 + c] /= cnt[b];
+      }
+    }
+  }
+  fillEmptyBins(rBins, cnt, numBins);
+  fillEmptyBins(bBins, cnt, numBins);
+
+  // Measure actual blended RMSE if we apply these orthogonal stops
+  let sqAfter = 0;
+  const outRes = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) {
+    const pos = clamp((xs[i] * ox + ys[i] * oy - qmin) / span2, 0, 1) * (numBins - 1);
+    const b0 = clamp(Math.floor(pos), 0, numBins - 1);
+    const b1 = Math.min(numBins - 1, b0 + 1);
+    const f = pos - b0;
+    for (let c = 0; c < 3; c++) {
+      const predDelta = rBins[b0 * 3 + c] * (1 - f) + rBins[b1 * 3 + c] * f;
+      const rem = res[i * 3 + c] - predDelta;
+      outRes[i * 3 + c] = rem;
+      sqAfter += (rem * rem) / 3;
+    }
+  }
+  const rmseAfter = Math.sqrt(sqAfter / n);
+  if (rmseBefore - rmseAfter < 0.5) return null;
+
+  // Simplify stops along residual delta curve to max 7 stops
+  const ts = Array.from({ length: numBins }, (_, i) => i / (numBins - 1));
+  const simStops = simplifyStops(ts, rBins, 1.4, 7);
+  const stopTags: string[] = [];
+  for (const st of simStops) {
+    const bi = clamp(Math.round(st.t * (numBins - 1)), 0, numBins - 1);
+    const dr = st.r;
+    const dg = st.g;
+    const db = st.b;
+    const maxAbs = Math.max(Math.abs(dr), Math.abs(dg), Math.abs(db));
+    if (maxAbs < 1.2) {
+      stopTags.push(`<stop offset="${(st.t * 100).toFixed(1)}%" stop-color="#808080" stop-opacity="0"/>`);
+      continue;
+    }
+    const cR = bBins[bi * 3];
+    const cG = bBins[bi * 3 + 1];
+    const cB = bBins[bi * 3 + 2];
+    let alpha = clamp(maxAbs / 90, 0.08, 0.72);
+    for (const [c, d] of [[cR, dr], [cG, dg], [cB, db]] as [number, number][]) {
+      if (d > 0 && c < 254 && d / (255 - c) > alpha) alpha = d / (255 - c);
+      if (d < 0 && c > 1 && -d / c > alpha) alpha = -d / c;
+    }
+    alpha = clamp(alpha, 0.08, 0.85);
+    const ovHex = rgbHex(cR + dr / alpha, cG + dg / alpha, cB + db / alpha);
+    stopTags.push(
+      `<stop offset="${(st.t * 100).toFixed(1)}%" stop-color="${ovHex}" stop-opacity="${alpha.toFixed(2)}"/>`,
+    );
+  }
+
+  cx /= n;
+  cy /= n;
+  const cProj = cx * ox + cy * oy;
+  const x1 = cx + (qmin - cProj) * ox;
+  const y1 = cy + (qmin - cProj) * oy;
+  const x2 = cx + (qmax - cProj) * ox;
+  const y2 = cy + (qmax - cProj) * oy;
+
+  return {
+    def: `<linearGradient id="${gradId}" gradientUnits="userSpaceOnUse" x1="${fmt(x1)}" y1="${fmt(y1)}" x2="${fmt(x2)}" y2="${fmt(y2)}">${stopTags.join('')}</linearGradient>`,
+    overlay: `<path d="${shapeD}" fill="url(#${gradId})"${fillRule}/>`,
+    rmseBefore,
+    rmseAfter,
+    residualRgb: outRes,
+  };
+}
+
+/**
+ * Fit smooth translucent radial spotlight / shadow overlays onto residual RGB.
  */
 function fitResidualSpotlights(
   xs: Float32Array,
@@ -1372,7 +1622,167 @@ function extractInnerVTracerSvg(
 }
 
 // ---------------------------------------------------------------------------
-// 7. Public Entrypoint
+// 6B. Clean foreground artwork extractor for gradient cards (preserves holes!)
+// ---------------------------------------------------------------------------
+
+function evalLinearAt(
+  x: number,
+  y: number,
+  bLin: ReturnType<typeof fitBestLinearGradient>,
+): [number, number, number] {
+  const span = Math.max(1e-4, bLin.pmax - bLin.pmin);
+  const t = clamp((x * bLin.ux + y * bLin.uy - bLin.pmin) / span, 0, 1);
+  return evalStops(bLin.stops, t);
+}
+
+/**
+ * Extract crisp foreground artwork sitting on top of a smooth gradient card
+ * (e.g. white hollow ring/glyph on a violet→pink rounded app icon), preserving
+ * inner holes cleanly so the smooth gradient shines straight through!
+ */
+function extractArtworkOverGradient(
+  sampleRgba: Uint8ClampedArray,
+  fullW: number,
+  shapeMask: Uint8Array,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  bLin: ReturnType<typeof fitBestLinearGradient>,
+  snapGeometry: boolean,
+): { svg: string; snapped: boolean } | null {
+  const cw = x1 - x0;
+  const ch = y1 - y0;
+  const cn = cw * ch;
+  const artMask = new Uint8Array(cn);
+  const artField = new Float32Array(cn);
+  let fgCount = 0;
+
+  for (let y = 0; y < ch; y++) {
+    const sy = y0 + y;
+    for (let x = 0; x < cw; x++) {
+      const sx = x0 + x;
+      const fi = sy * fullW + sx;
+      if (!shapeMask[fi]) continue;
+      const [br, bg, bb] = evalLinearAt(sx, sy, bLin);
+      const p = fi * 4;
+      const d = Math.hypot(sampleRgba[p] - br, sampleRgba[p + 1] - bg, sampleRgba[p + 2] - bb);
+      const li = y * cw + x;
+      artField[li] = clamp(d / 60, 0, 1);
+      if (d > 30) {
+        artMask[li] = 1;
+        fgCount++;
+      }
+    }
+  }
+  if (fgCount < 24 || fgCount > cn * 0.85) return null;
+
+  // Connected components inside artwork mask
+  const labels = new Int32Array(cn);
+  const queue = new Int32Array(cn);
+  const minArea = Math.max(20, Math.floor(cn * 0.0005));
+  let nextLbl = 0;
+  const pieces: string[] = [];
+  let snappedAny = false;
+
+  for (let i = 0; i < cn; i++) {
+    if (!artMask[i] || labels[i]) continue;
+    nextLbl++;
+    let head = 0, tail = 0;
+    queue[tail++] = i;
+    labels[i] = nextLbl;
+    let px0 = cw, py0 = ch, px1 = 0, py1 = 0;
+    const rs: number[] = [], gs: number[] = [], bs: number[] = [];
+    while (head < tail) {
+      const idx = queue[head++];
+      const lx = idx % cw;
+      const ly = (idx - lx) / cw;
+      if (lx < px0) px0 = lx;
+      if (lx > px1) px1 = lx;
+      if (ly < py0) py0 = ly;
+      if (ly > py1) py1 = ly;
+      if (tail % 3 === 0) {
+        const fi = ((y0 + ly) * fullW + (x0 + lx)) * 4;
+        rs.push(sampleRgba[fi]);
+        gs.push(sampleRgba[fi + 1]);
+        bs.push(sampleRgba[fi + 2]);
+      }
+      if (lx > 0 && artMask[idx - 1] && !labels[idx - 1]) { labels[idx - 1] = nextLbl; queue[tail++] = idx - 1; }
+      if (lx < cw - 1 && artMask[idx + 1] && !labels[idx + 1]) { labels[idx + 1] = nextLbl; queue[tail++] = idx + 1; }
+      if (ly > 0 && artMask[idx - cw] && !labels[idx - cw]) { labels[idx - cw] = nextLbl; queue[tail++] = idx - cw; }
+      if (ly < ch - 1 && artMask[idx + cw] && !labels[idx + cw]) { labels[idx + cw] = nextLbl; queue[tail++] = idx + cw; }
+    }
+    if (tail < minArea) continue;
+
+    const med = (a: number[]) => {
+      const s = a.slice().sort((u, v) => u - v);
+      return s[Math.floor(s.length / 2)] ?? 255;
+    };
+    const fillHex = rgbHex(med(rs), med(gs), med(bs));
+
+    // Check color uniformity — if multi-colored artwork, let VTracer trace it instead
+    const mr = med(rs), mg = med(gs), mb = med(bs);
+    let sq = 0;
+    for (let k = 0; k < rs.length; k++) {
+      sq += ((rs[k] - mr) ** 2 + (gs[k] - mg) ** 2 + (bs[k] - mb) ** 2) / 3;
+    }
+    if (rs.length > 0 && Math.sqrt(sq / rs.length) > 32) {
+      return null;
+    }
+
+    // Isolate this piece's field for sub-pixel Marching Squares (preserves holes!)
+    const lpx0 = Math.max(0, px0 - 2);
+    const lpy0 = Math.max(0, py0 - 2);
+    const lpx1 = Math.min(cw, px1 + 3);
+    const lpy1 = Math.min(ch, py1 + 3);
+    const localF = new Float32Array(cn);
+    for (let ly = lpy0; ly < lpy1; ly++) {
+      for (let lx = lpx0; lx < lpx1; lx++) {
+        const idx = ly * cw + lx;
+        if (labels[idx] === nextLbl) localF[idx] = artField[idx];
+        else if (!artMask[idx]) localF[idx] = artField[idx];
+      }
+    }
+    const loops = extractSubpixelLoops(localF, cw, lpx0, lpy0, lpx1, lpy1, 0.5)
+      .map((pts) => ({ pts, area: polygonArea(pts) }))
+      .filter((l) => l.area >= Math.max(12, tail * 0.015))
+      .sort((a, b) => b.area - a.area);
+    if (loops.length === 0) continue;
+
+    const subDs: string[] = [];
+    for (const lp of loops) {
+      const cf = snapGeometry ? fitCircleKasa(lp.pts) : null;
+      if (isGoodCircle(cf)) {
+        subDs.push(circlePathD(cf!.cx + x0, cf!.cy + y0, cf!.r));
+        snappedAny = true;
+      } else {
+        const shifted = lp.pts.map((p) => ({ x: p.x + x0, y: p.y + y0 }));
+        const gf = snapGeometry ? tryFitGeometricLineArc(shifted) : null;
+        if (gf) {
+          subDs.push(gf);
+          snappedAny = true;
+        } else {
+          // Smooth simplified closed spline fallback for just this artwork loop
+          const rdp = rdpOpen(shifted.concat([shifted[0]]), 0.7);
+          const ptsD = [`M${fmt(rdp[0].x)},${fmt(rdp[0].y)}`];
+          for (let i = 1; i < rdp.length - 1; i++) {
+            ptsD.push(`L${fmt(rdp[i].x)},${fmt(rdp[i].y)}`);
+          }
+          ptsD.push('Z');
+          subDs.push(ptsD.join(' '));
+        }
+      }
+    }
+    const fr = loops.length > 1 ? ' fill-rule="evenodd"' : '';
+    pieces.push(`<path d="${subDs.join(' ')}" fill="${fillHex}"${fr}/>`);
+  }
+
+  if (pieces.length === 0) return null;
+  return { svg: pieces.join(''), snapped: snappedAny };
+}
+
+// ---------------------------------------------------------------------------
+// 7. Public Entrypoint — hybrid-pca-vtracer-2.0
 // ---------------------------------------------------------------------------
 
 export function tryBrowserHybridVectorize(
@@ -1380,8 +1790,11 @@ export function tryBrowserHybridVectorize(
   width: number,
   height: number,
   opts: HybridEngineOptions,
-): { svg: string; strategies: string[]; gradientCount: number } | null {
-  const fg = computeForeground(rgba, width, height);
+): HybridEngineResult | null {
+  // Always sample colors, alpha boundaries, and gradients from the UNTOUCHED resized image
+  // (never bilateral-blurred / fringe-snapped pixels) so vector edges match 100% accurately!
+  const sampleRgba = opts.origRgba ?? rgba;
+  const fg = computeForeground(sampleRgba, width, height);
   if (!fg) return null;
 
   const { mask, field, solidBgRgb } = fg;
@@ -1437,6 +1850,7 @@ export function tryBrowserHybridVectorize(
   const defs: string[] = [];
   const body: string[] = [];
   const strategySet = new Set<string>(['Clean Shape Extraction']);
+  const refinableShapes: RefinableShape[] = [];
   let gradientCount = 0;
 
   if (solidBgRgb && opts.preserveSolidBg) {
@@ -1444,8 +1858,8 @@ export function tryBrowserHybridVectorize(
   }
 
   const detail = clamp(Math.round(opts.detail), 1, 10);
-  const solidTol = 6.2 - detail * 0.25;
-  const gradTol = 12.5 - detail * 0.45;
+  const solidTol = 5.5 - detail * 0.25;
+  const gradTol = 12.5 - detail * 0.4;
   const fineLayerDiff = Math.max(3, Math.round(13 - detail * 0.9));
 
   let shapeNum = 0;
@@ -1549,17 +1963,9 @@ export function tryBrowserHybridVectorize(
           optimize: 1,
         });
         const binPaths = binSvg.match(/<path\b[^>]*\/?>/gi) ?? [];
-        const shapeOnly = binPaths
-          .filter((p) => !/fill="#(?:fff|ffffff)"/i.test(p))
-          .map((p) => p.match(/\bd="([^"]+)"/)?.[1] ?? '')
-          .filter(Boolean);
-        if (shapeOnly.length === 0) continue;
-        // Translate inline via wrapper directly so VTracer coordinates stay 100% exact!
         const inner = binPaths.filter((p) => !/fill="#(?:fff|ffffff)"/i.test(p));
         if (inner.length === 0) continue;
 
-        // Check if this organic shape is a solid monochrome stroke/shape (e.g., handwritten signature)
-        // vs a large rounded logo/app-icon containing inner colours or smooth gradients!
         const sSampleRs: number[] = [];
         const sSampleGs: number[] = [];
         const sSampleBs: number[] = [];
@@ -1568,10 +1974,10 @@ export function tryBrowserHybridVectorize(
           for (let x = x0; x < x1; x += sStride) {
             const idx = y * width + x;
             if (!compMask[idx]) continue;
-            if (solidBgRgb === null && rgba[idx * 4 + 3] < 210) continue;
-            sSampleRs.push(rgba[idx * 4]);
-            sSampleGs.push(rgba[idx * 4 + 1]);
-            sSampleBs.push(rgba[idx * 4 + 2]);
+            if (solidBgRgb === null && sampleRgba[idx * 4 + 3] < 210) continue;
+            sSampleRs.push(sampleRgba[idx * 4]);
+            sSampleGs.push(sampleRgba[idx * 4 + 1]);
+            sSampleBs.push(sampleRgba[idx * 4 + 2]);
           }
         }
         const qMed = (arr: number[], q = 0.5) => {
@@ -1593,7 +1999,6 @@ export function tryBrowserHybridVectorize(
         const fillRatio = comp.area / Math.max(1, bw * bh);
 
         if (fillRatio < 0.35 || quickSolidRmse <= solidTol + 2 || !opts.reconstructGradients) {
-          // Thin signature stroke or genuinely solid single-color shape
           const fillHex = rgbHex(qMed(sSampleRs, 0.4), qMed(sSampleGs, 0.4), qMed(sSampleBs, 0.4));
           const colored = inner.map((p) => p.replace(/fill="[^"]*"/i, `fill="${fillHex}"`));
           body.push(`<g transform="translate(${x0},${y0})">${colored.join('')}</g>`);
@@ -1601,14 +2006,14 @@ export function tryBrowserHybridVectorize(
           continue;
         }
 
-        // Large rounded-corner logo / gradient app-icon card: preserve inner multi-color artwork
-        // and smooth background gradient clipped strictly inside the clean VTracer outer silhouette!
+        // Large rounded-corner logo / gradient app-icon card
         const clipIdBin = `alira-cb${shapeNum}`;
         const gradIdBin = `alira-gb${shapeNum}`;
-        const binClipPath = inner.map((p) => p.replace(/fill="[^"]*"/i, '').replace(/<path\b/, `<path transform="translate(${x0},${y0})"`)).join('');
+        const binClipPath = inner
+          .map((p) => p.replace(/fill="[^"]*"/i, '').replace(/<path\b/, `<path clip-rule="evenodd" transform="translate(${x0},${y0})"`))
+          .join('');
         defs.push(`<clipPath id="${clipIdBin}">${binClipPath}</clipPath>`);
 
-        // Check outer border band for smooth background gradient (e.g. violet->pink app icon)
         const bxL2: number[] = [];
         const byL2: number[] = [];
         const brgbL2: number[] = [];
@@ -1619,20 +2024,20 @@ export function tryBrowserHybridVectorize(
           for (let x = x0 + er2; x < x1 - er2; x += bStride2) {
             const idx = y * width + x;
             if (!compMask[idx]) continue;
-            if (solidBgRgb === null && rgba[idx * 4 + 3] < 210) continue;
+            if (solidBgRgb === null && sampleRgba[idx * 4 + 3] < 210) continue;
             const inBand = y - comp.y0 < bandR2 || comp.y1 - 1 - y < bandR2 || x - comp.x0 < bandR2 || comp.x1 - 1 - x < bandR2;
             if (!inBand) continue;
             if (!compMask[idx - er2] || !compMask[idx + er2] || !compMask[idx - er2 * width] || !compMask[idx + er2 * width]) continue;
             bxL2.push(x);
             byL2.push(y);
-            brgbL2.push(rgba[idx * 4], rgba[idx * 4 + 1], rgba[idx * 4 + 2]);
+            brgbL2.push(sampleRgba[idx * 4], sampleRgba[idx * 4 + 1], sampleRgba[idx * 4 + 2]);
           }
         }
         let useBgGrad2 = false;
         let bgFill2 = `fill="${rgbHex(mR, mG, mB)}"`;
-        let bandRgb2: Float32Array | null = null;
+        let bLinRef: ReturnType<typeof fitBestLinearGradient> | null = null;
         if (bxL2.length >= 120) {
-          bandRgb2 = new Float32Array(brgbL2);
+          const bandRgb2 = new Float32Array(brgbL2);
           const bmR = qMed(bxL2.map((_, i) => brgbL2[i * 3]), 0.5);
           const bmG = qMed(bxL2.map((_, i) => brgbL2[i * 3 + 1]), 0.5);
           const bmB = qMed(bxL2.map((_, i) => brgbL2[i * 3 + 2]), 0.5);
@@ -1662,44 +2067,50 @@ export function tryBrowserHybridVectorize(
               );
               bgFill2 = `fill="url(#${gradIdBin})"`;
               useBgGrad2 = true;
+              bLinRef = bLin;
               gradientCount++;
-              strategySet.add('PCA Gradient Reconstruction');
+              strategySet.add('2D Multi-Layer Gradient');
             }
           }
         }
 
-        let innerArt = extractInnerVTracerSvg(
-          rgba,
-          width,
-          compMask,
-          x0,
-          y0,
-          x1,
-          y1,
-          [mR, mG, mB],
-          fineLayerDiff,
-          useBgGrad2,
-        );
-        if (useBgGrad2 && bandRgb2) {
-          const mPaths = innerArt.match(/<path\b[^>]*\/?>/gi) ?? [];
-          const kept = mPaths.filter((el) => {
-            const fm = el.match(/fill="#([0-9A-Fa-f]{6})"/);
-            if (!fm) return true;
-            const hx = fm[1];
-            const pr = parseInt(hx.slice(0, 2), 16);
-            const pg = parseInt(hx.slice(2, 4), 16);
-            const pb = parseInt(hx.slice(4, 6), 16);
-            let dMin = Infinity;
-            for (let i = 0; i < bandRgb2!.length; i += 3) {
-              const d = Math.hypot(bandRgb2![i] - pr, bandRgb2![i + 1] - pg, bandRgb2![i + 2] - pb);
-              if (d < dMin) dMin = d;
-            }
-            return dMin >= 22;
-          });
-          innerArt = `<g transform="translate(${x0},${y0})">${kept.join('')}</g>`;
+        // Preserve hollow inner artwork cleanly over the gradient card!
+        let innerArtSvg: string | null = null;
+        if (useBgGrad2 && bLinRef) {
+          const art = extractArtworkOverGradient(
+            sampleRgba,
+            width,
+            compMask,
+            x0,
+            y0,
+            x1,
+            y1,
+            bLinRef,
+            opts.snapGeometry,
+          );
+          if (art) {
+            innerArtSvg = art.svg;
+            if (art.snapped) strategySet.add('Exact Circle/Arc Geometry');
+          }
         }
+        if (!innerArtSvg) {
+          innerArtSvg = extractInnerVTracerSvg(
+            sampleRgba,
+            width,
+            compMask,
+            x0,
+            y0,
+            x1,
+            y1,
+            [mR, mG, mB],
+            fineLayerDiff,
+            useBgGrad2,
+          );
+        }
+
         const bgBase = inner.map((p) => p.replace(/fill="[^"]*"/i, bgFill2)).join('');
-        body.push(`<g clip-path="url(#${clipIdBin})"><g transform="translate(${x0},${y0})">${bgBase}</g>${innerArt}</g>`);
+        body.push(`<g clip-path="url(#${clipIdBin})"><g transform="translate(${x0},${y0})">${bgBase}</g>${innerArtSvg}</g>`);
+        refinableShapes.push({ clipId: clipIdBin, mask: compMask, x0, y0, x1, y1, hasOwnClip: true });
         strategySet.add('Razor-Sharp Edge Clipping');
         strategySet.add('Cubic Bézier Fitting');
         continue;
@@ -1719,8 +2130,9 @@ export function tryBrowserHybridVectorize(
     const shapeD = subPaths.join(' ');
     if (!shapeD) continue;
     const fillRule = holes.length > 0 ? ' fill-rule="evenodd"' : '';
+    const clipRule = holes.length > 0 ? ' clip-rule="evenodd" fill-rule="evenodd"' : '';
 
-    // Collect strictly eroded interior pixels (avoids ALL anti-aliased dark edge pixels!)
+    // Collect strictly eroded interior pixels from UNTOUCHED sampleRgba
     const erodeR = Math.min(bw, bh) >= 40 ? 2 : 1;
     const sxList: number[] = [];
     const syList: number[] = [];
@@ -1729,8 +2141,7 @@ export function tryBrowserHybridVectorize(
       for (let x = x0 + erodeR; x < x1 - erodeR; x += stride) {
         const idx = y * width + x;
         if (!compMask[idx]) continue;
-        if (solidBgRgb === null && rgba[idx * 4 + 3] < 210) continue;
-        // Check 4-way erosion clearance
+        if (solidBgRgb === null && sampleRgba[idx * 4 + 3] < 210) continue;
         if (
           !compMask[idx - erodeR] ||
           !compMask[idx + erodeR] ||
@@ -1767,12 +2178,12 @@ export function tryBrowserHybridVectorize(
       xs[i] = sxList[i];
       ys[i] = syList[i];
       const pi = (syList[i] * width + sxList[i]) * 4;
-      sRgb[i * 3] = rgba[pi];
-      sRgb[i * 3 + 1] = rgba[pi + 1];
-      sRgb[i * 3 + 2] = rgba[pi + 2];
-      rsArr.push(rgba[pi]);
-      gsArr.push(rgba[pi + 1]);
-      bsArr.push(rgba[pi + 2]);
+      sRgb[i * 3] = sampleRgba[pi];
+      sRgb[i * 3 + 1] = sampleRgba[pi + 1];
+      sRgb[i * 3 + 2] = sampleRgba[pi + 2];
+      rsArr.push(sampleRgba[pi]);
+      gsArr.push(sampleRgba[pi + 1]);
+      bsArr.push(sampleRgba[pi + 2]);
     }
     const med = (a: number[]) => {
       const s = a.slice().sort((x, y) => x - y);
@@ -1788,9 +2199,10 @@ export function tryBrowserHybridVectorize(
       sqSolid += (dr * dr + dg * dg + db * db) / 3;
     }
     const solidRmse = Math.sqrt(sqSolid / sn);
+    const clipId = `alira-c${shapeNum}`;
+    const gradId = `alira-g${shapeNum}`;
 
     if (!opts.reconstructGradients || solidRmse <= solidTol) {
-      // Emit native semantic `<circle>` primitive for solid circular shapes (cleanest SVG!)
       if (outIsCircle && holes.length === 0) {
         body.push(
           `<circle cx="${fmt(outCircle!.cx)}" cy="${fmt(outCircle!.cy)}" r="${fmt(outCircle!.r)}" fill="${rgbHex(medRgb[0], medRgb[1], medRgb[2])}"/>`,
@@ -1798,18 +2210,16 @@ export function tryBrowserHybridVectorize(
       } else {
         body.push(`<path d="${shapeD}" fill="${rgbHex(medRgb[0], medRgb[1], medRgb[2])}"${fillRule}/>`);
       }
+      refinableShapes.push({ clipId, mask: compMask, x0, y0, x1, y1, hasOwnClip: false, shapeD, fillRule });
       continue;
     }
-
-    const clipId = `alira-c${shapeNum}`;
-    const gradId = `alira-g${shapeNum}`;
 
     const lin = fitBestLinearGradient(xs, ys, sRgb);
     const rad = fitBestRadialGradient(xs, ys, sRgb);
 
-    // Special exact annular chrome ring shading!
+    // 1. Annular Metallic Ring: 24 seamless 15° arc segments + optional radial bevel overlay!
+    // CRITICAL: `<clipPath>` uses `clip-rule="evenodd"` so the inner hole is ACTUALLY punched out!
     if (isAnnularRing) {
-      const nWedges = detail >= 7 ? 60 : 40;
       const conic = buildConicRingSvg(
         ringGeom.cx,
         ringGeom.cy,
@@ -1820,64 +2230,100 @@ export function tryBrowserHybridVectorize(
         sRgb,
         clipId,
         gradId,
-        nWedges,
+        24, // Every 15° around the ring perimeter
       );
-      if (conic.rmse + 0.8 < Math.min(lin.rmse, rad.rmse)) {
-        defs.push(`<clipPath id="${clipId}"><path d="${shapeD}" fill-rule="evenodd"/></clipPath>`);
+      if (conic.rmse + 0.4 < Math.min(lin.rmse, rad.rmse)) {
+        defs.push(`<clipPath id="${clipId}"><path d="${shapeD}" clip-rule="evenodd" fill-rule="evenodd"/></clipPath>`);
         defs.push(...conic.defs);
         body.push(conic.body);
-        gradientCount += nWedges;
-        strategySet.add('Metallic Ring Gradient');
+        gradientCount += conic.gradCount;
+        strategySet.add('15° Metallic Ring Arcs');
+        refinableShapes.push({ clipId, mask: compMask, x0, y0, x1, y1, hasOwnClip: true });
         continue;
       }
     }
 
-    // Check if shape has sharp internal edges (multi-color logo like violet A or app icon)
-    const sharpInner = hasSharpInternalEdges(rgba, width, compMask, x0, y0, x1, y1);
-
-    // Check smooth multi-stop linear or radial gradient ONLY when interior is genuinely smooth!
+    const sharpInner = hasSharpInternalEdges(sampleRgba, width, compMask, x0, y0, x1, y1);
     const bestGradRmse = Math.min(lin.rmse, rad.rmse);
-    if (!sharpInner && bestGradRmse <= gradTol) {
-      if (lin.rmse <= rad.rmse + 0.6) {
-        defs.push(
-          `<linearGradient id="${gradId}" gradientUnits="userSpaceOnUse" x1="${fmt(lin.x1)}" y1="${fmt(lin.y1)}" x2="${fmt(lin.x2)}" y2="${fmt(lin.y2)}">${renderStops(lin.stops)}</linearGradient>`,
-        );
-      } else {
+
+    // 2. Smooth 2D Multi-Layer Gradient for Filled Shapes (bars, arrows, diamonds, polygons)
+    if (!sharpInner) {
+      const useRadial = rad.rmse + 0.6 < lin.rmse && bestGradRmse <= gradTol;
+      if (useRadial) {
         defs.push(
           `<radialGradient id="${gradId}" gradientUnits="userSpaceOnUse" cx="${fmt(rad.cx)}" cy="${fmt(rad.cy)}" r="${fmt(rad.r)}">${renderStops(rad.stops)}</radialGradient>`,
         );
+        if (outIsCircle && holes.length === 0) {
+          body.push(`<circle cx="${fmt(outCircle!.cx)}" cy="${fmt(outCircle!.cy)}" r="${fmt(outCircle!.r)}" fill="url(#${gradId})"/>`);
+        } else {
+          body.push(`<path d="${shapeD}" fill="url(#${gradId})"${fillRule}/>`);
+        }
+        gradientCount++;
+        strategySet.add('2D Multi-Layer Gradient');
+        refinableShapes.push({ clipId, mask: compMask, x0, y0, x1, y1, hasOwnClip: false, shapeD, fillRule });
+        continue;
       }
-      if (outIsCircle && holes.length === 0) {
-        body.push(`<circle cx="${fmt(outCircle!.cx)}" cy="${fmt(outCircle!.cy)}" r="${fmt(outCircle!.r)}" fill="url(#${gradId})"/>`);
-      } else {
-        body.push(`<path d="${shapeD}" fill="url(#${gradId})"${fillRule}/>`);
-      }
-      gradientCount++;
-      strategySet.add('PCA Gradient Reconstruction');
-      continue;
-    }
 
-    // Smooth 2D brushed metallic / glossy face (no sharp internal colour boundaries!)
-    if (!sharpInner) {
-      const spot = fitResidualSpotlights(xs, ys, sRgb, lin, bw, bh, shapeD, fillRule, gradId);
+      // Pass 1: High-precision up to 9-stop linear gradient along principal RGB PCA axis
       defs.push(
         `<linearGradient id="${gradId}" gradientUnits="userSpaceOnUse" x1="${fmt(lin.x1)}" y1="${fmt(lin.y1)}" x2="${fmt(lin.x2)}" y2="${fmt(lin.y2)}">${renderStops(lin.stops)}</linearGradient>`,
       );
-      defs.push(`<clipPath id="${clipId}"><path d="${shapeD}"${fillRule}/></clipPath>`);
-      defs.push(...spot.defs);
-      body.push(
-        `<g clip-path="url(#${clipId})"><path d="${shapeD}" fill="url(#${gradId})"${fillRule}/>${spot.overlays.join('')}</g>`,
+      gradientCount++;
+      const layers: string[] = [];
+      let needsClip = false;
+
+      // Pass 2: Orthogonal residual linear gradient overlay inside the same clipPath
+      const ortho = fitOrthogonalResidualGradient(
+        xs,
+        ys,
+        sRgb,
+        lin,
+        shapeD,
+        fillRule,
+        `${gradId}-o`,
       );
-      gradientCount += 1 + spot.defs.length;
-      strategySet.add('Gradient Reconstruction');
-      strategySet.add('Razor-Sharp Edge Clipping');
+      if (ortho) {
+        defs.push(ortho.def);
+        layers.push(ortho.overlay);
+        gradientCount++;
+        needsClip = true;
+        strategySet.add('2D Multi-Layer Gradient');
+      } else {
+        strategySet.add('9-Stop PCA Gradient');
+      }
+
+      // Optional residual spotlights if significant 2D glint/bevel error remains
+      const curRmse = ortho ? ortho.rmseAfter : lin.rmse;
+      if (curRmse > 4.2) {
+        const spot = fitResidualSpotlights(xs, ys, sRgb, lin, bw, bh, shapeD, fillRule, gradId);
+        if (spot.defs.length > 0 && spot.rmse + 0.4 < curRmse) {
+          defs.push(...spot.defs);
+          layers.push(...spot.overlays);
+          gradientCount += spot.defs.length;
+          needsClip = true;
+        }
+      }
+
+      if (needsClip) {
+        defs.push(`<clipPath id="${clipId}"><path d="${shapeD}"${clipRule}/></clipPath>`);
+        body.push(
+          `<g clip-path="url(#${clipId})"><path d="${shapeD}" fill="url(#${gradId})"${fillRule}/>${layers.join('')}</g>`,
+        );
+        refinableShapes.push({ clipId, mask: compMask, x0, y0, x1, y1, hasOwnClip: true });
+      } else if (outIsCircle && holes.length === 0) {
+        body.push(`<circle cx="${fmt(outCircle!.cx)}" cy="${fmt(outCircle!.cy)}" r="${fmt(outCircle!.r)}" fill="url(#${gradId})"/>`);
+        refinableShapes.push({ clipId, mask: compMask, x0, y0, x1, y1, hasOwnClip: false, shapeD, fillRule });
+      } else {
+        body.push(`<path d="${shapeD}" fill="url(#${gradId})"${fillRule}/>`);
+        refinableShapes.push({ clipId, mask: compMask, x0, y0, x1, y1, hasOwnClip: false, shapeD, fillRule });
+      }
       continue;
     }
 
-    // Multi-color logo or gradient app-icon card with crisp inner glyphs!
-    // Check outer border band (inner ~14% margin) for a smooth background gradient (e.g. Stripe/iOS icon)
+    // 3. Multi-color logo or gradient app-icon card with crisp inner glyphs
     let useBgGrad = false;
     let bgFillAttr = `fill="${rgbHex(medRgb[0], medRgb[1], medRgb[2])}"`;
+    let bLinMain: ReturnType<typeof fitBestLinearGradient> | null = null;
     const bandR = Math.max(8, Math.round(Math.min(bw, bh) * 0.14));
     const bxL: number[] = [];
     const byL: number[] = [];
@@ -1887,8 +2333,7 @@ export function tryBrowserHybridVectorize(
       for (let x = x0 + erodeR; x < x1 - erodeR; x += bStride) {
         const idx = y * width + x;
         if (!compMask[idx]) continue;
-        if (solidBgRgb === null && rgba[idx * 4 + 3] < 210) continue;
-        // Keep pixels close to outer edge (within bandR) but strictly inside erodeR
+        if (solidBgRgb === null && sampleRgba[idx * 4 + 3] < 210) continue;
         const inTop = y - comp.y0 < bandR;
         const inBot = comp.y1 - 1 - y < bandR;
         const inLeft = x - comp.x0 < bandR;
@@ -1897,14 +2342,13 @@ export function tryBrowserHybridVectorize(
         if (!compMask[idx - erodeR] || !compMask[idx + erodeR] || !compMask[idx - erodeR * width] || !compMask[idx + erodeR * width]) continue;
         bxL.push(x);
         byL.push(y);
-        brgbL.push(rgba[idx * 4], rgba[idx * 4 + 1], rgba[idx * 4 + 2]);
+        brgbL.push(sampleRgba[idx * 4], sampleRgba[idx * 4 + 1], sampleRgba[idx * 4 + 2]);
       }
     }
-    let bandRgbArr: Float32Array | null = null;
     if (opts.reconstructGradients && bxL.length >= 120) {
       const bXs = new Float32Array(bxL);
       const bYs = new Float32Array(byL);
-      bandRgbArr = new Float32Array(brgbL);
+      const bandRgbArr = new Float32Array(brgbL);
       const bmR = med(bxL.map((_, i) => brgbL[i * 3]));
       const bmG = med(bxL.map((_, i) => brgbL[i * 3 + 1]));
       const bmB = med(bxL.map((_, i) => brgbL[i * 3 + 2]));
@@ -1918,7 +2362,6 @@ export function tryBrowserHybridVectorize(
       if (Math.sqrt(bsq / bxL.length) > 10.0) {
         const bLin = fitBestLinearGradient(bXs, bYs, bandRgbArr);
         if (bLin.rmse <= 6.0) {
-          // Extrapolate gradient line across full shape bbox so center smoothly interpolates!
           const corners = [
             [x0, y0],
             [x1, y0],
@@ -1940,47 +2383,50 @@ export function tryBrowserHybridVectorize(
           );
           bgFillAttr = `fill="url(#${gradId})"`;
           useBgGrad = true;
+          bLinMain = bLin;
           gradientCount++;
-          strategySet.add('Gradient Reconstruction');
+          strategySet.add('2D Multi-Layer Gradient');
         }
       }
     }
 
-    defs.push(`<clipPath id="${clipId}"><path d="${shapeD}"${fillRule}/></clipPath>`);
-    let inner = extractInnerVTracerSvg(
-      rgba,
-      width,
-      compMask,
-      x0,
-      y0,
-      x1,
-      y1,
-      medRgb,
-      fineLayerDiff,
-      useBgGrad,
-    );
-    // Drop subtle banding paths that lie close to the smooth outer background gradient!
-    if (useBgGrad && bandRgbArr) {
-      const mPaths = inner.match(/<path\b[^>]*\/?>/gi) ?? [];
-      const kept = mPaths.filter((el) => {
-        const fm = el.match(/fill="#([0-9A-Fa-f]{6})"/);
-        if (!fm) return true;
-        const hx = fm[1];
-        const pr = parseInt(hx.slice(0, 2), 16);
-        const pg = parseInt(hx.slice(2, 4), 16);
-        const pb = parseInt(hx.slice(4, 6), 16);
-        let dMin = Infinity;
-        for (let i = 0; i < bandRgbArr!.length; i += 3) {
-          const d = Math.hypot(bandRgbArr![i] - pr, bandRgbArr![i + 1] - pg, bandRgbArr![i + 2] - pb);
-          if (d < dMin) dMin = d;
-        }
-        return dMin >= 22;
-      });
-      inner = `<g transform="translate(${x0},${y0})">${kept.join('')}</g>`;
+    defs.push(`<clipPath id="${clipId}"><path d="${shapeD}"${clipRule}/></clipPath>`);
+    let innerSvg: string | null = null;
+    if (useBgGrad && bLinMain) {
+      const art = extractArtworkOverGradient(
+        sampleRgba,
+        width,
+        compMask,
+        x0,
+        y0,
+        x1,
+        y1,
+        bLinMain,
+        opts.snapGeometry,
+      );
+      if (art) {
+        innerSvg = art.svg;
+        if (art.snapped) strategySet.add('Exact Circle/Arc Geometry');
+      }
+    }
+    if (!innerSvg) {
+      innerSvg = extractInnerVTracerSvg(
+        sampleRgba,
+        width,
+        compMask,
+        x0,
+        y0,
+        x1,
+        y1,
+        medRgb,
+        fineLayerDiff,
+        useBgGrad,
+      );
     }
     body.push(
-      `<g clip-path="url(#${clipId})"><path d="${shapeD}" ${bgFillAttr}${fillRule}/>${inner}</g>`,
+      `<g clip-path="url(#${clipId})"><path d="${shapeD}" ${bgFillAttr}${fillRule}/>${innerSvg}</g>`,
     );
+    refinableShapes.push({ clipId, mask: compMask, x0, y0, x1, y1, hasOwnClip: true });
     strategySet.add('Razor-Sharp Edge Clipping');
   }
 
@@ -1988,5 +2434,5 @@ export function tryBrowserHybridVectorize(
 
   const defsBlock = defs.length > 0 ? `<defs>${defs.join('')}</defs>` : '';
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}">${defsBlock}${body.join('')}</svg>`;
-  return { svg, strategies: Array.from(strategySet), gradientCount };
+  return { svg, strategies: Array.from(strategySet), gradientCount, shapes: refinableShapes };
 }
